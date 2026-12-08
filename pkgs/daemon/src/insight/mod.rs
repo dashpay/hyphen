@@ -20,6 +20,7 @@
 mod asm;
 mod block;
 mod fixed;
+mod gov;
 mod num;
 mod pools;
 mod status;
@@ -72,6 +73,13 @@ pub(crate) fn router(state: AppState) -> Router {
     .route("/masternodes/list", get(fixed::masternodes))
     .route("/masternodes/validate/{payee}", get(fixed::masternodes))
     .route("/utils/estimatefee", get(fixed::estimate_fee))
+    .route("/gobject/list", get(gov::list))
+    .route("/gobject/list/{filter}", get(gov::list_filtered))
+    .route("/gobject/get/{hash}", get(gov::show))
+    .route("/gobject/info", get(gov::info))
+    .route("/gobject/count", get(gov::count))
+    .route("/gobject/votes/current/{hash}", get(gov::current_votes))
+    .route("/governance/budget/{blockindex}", get(gov::budget))
     .fallback(not_found)
     .method_not_allowed_fallback(not_found)
     .layer(middleware::from_fn(envelope))

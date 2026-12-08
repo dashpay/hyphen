@@ -472,6 +472,52 @@ impl CoreRpcClient {
     decode_governance_votes(value)
   }
 
+  /// Read the superblock triggers the node currently holds.
+  ///
+  /// # Errors
+  ///
+  /// Returns `DaemonError::RestSource` when the RPC request or decode fails.
+  pub async fn list_governance_triggers(&self) -> Result<GovernanceObjectMap, DaemonError> {
+    let value = self
+      .call_value(
+        0,
+        "gobject",
+        Value::Array(vec![
+          Value::String("list".to_owned()),
+          Value::String("all".to_owned()),
+          Value::String("triggers".to_owned()),
+        ]),
+      )
+      .await?;
+    decode_governance_objects(value)
+  }
+
+  /// Read the node's governance parameters and superblock schedule.
+  ///
+  /// # Errors
+  ///
+  /// Returns `DaemonError::RestSource` when the RPC request fails.
+  pub async fn get_governance_info(&self) -> Result<Value, DaemonError> {
+    self
+      .call_value(0, "getgovernanceinfo", Value::Array(Vec::new()))
+      .await
+  }
+
+  /// Read the node's count of governance objects and votes.
+  ///
+  /// # Errors
+  ///
+  /// Returns `DaemonError::RestSource` when the RPC request fails.
+  pub async fn get_governance_count(&self) -> Result<Value, DaemonError> {
+    self
+      .call_value(
+        0,
+        "gobject",
+        Value::Array(vec![Value::String("count".to_owned())]),
+      )
+      .await
+  }
+
   /// Read the latest registered deterministic masternode list.
   ///
   /// # Errors

@@ -17,6 +17,7 @@
 use serde::ser::Error as _;
 use serde::{Serialize, Serializer};
 use serde_json::value::RawValue;
+use serde_json::Value;
 
 /// Base units in one coin.
 const COIN: f64 = 1e8;
@@ -38,6 +39,75 @@ impl Serialize for JsNum {
     let raw = RawValue::from_string(js_number(self.0)).map_err(S::Error::custom)?;
     raw.serialize(serializer)
   }
+}
+
+/// Any JSON value as `JSON.stringify(JSON.parse(text))` prints it: numbers by
+/// the rules of [`JsNum`], everything else as it is.
+///
+/// Insight parses what the node sends and prints it again, so a value it only
+/// passes on still changes spelling on the way: `1.00000000` becomes `1`.
+/// Object members come out in the order `serde_json` keeps them, which is by
+/// name; the callers name the members of every object whose order matters.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct JsValue<'a>(pub &'a Value);
+
+impl Serialize for JsValue<'_> {
+  fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+    match self.0 {
+      Value::Number(number) => match number.as_f64() {
+        Some(value) => JsNum(value).serialize(serializer),
+        None => number.serialize(serializer),
+      },
+      Value::Array(items) => serializer.collect_seq(items.iter().map(JsValue)),
+      Value::Object(members) => {
+        serializer.collect_map(members.iter().map(|(name, value)| (name, JsValue(value))))
+      }
+      other => other.serialize(serializer),
+    }
+  }
+}
+
+/// JavaScript's `parseFloat(text)`: leading whitespace, then the longest
+/// prefix that is a decimal number or a signed `Infinity`. `NaN` when there
+/// is none.
+pub(crate) fn js_parse_float(text: &str) -> f64 {
+  let trimmed = text.trim_start_matches(|c: char| c.is_whitespace() || c == '\u{feff}');
+  let bytes = trimmed.as_bytes();
+  let mut end = usize::from(matches!(bytes.first(), Some(b'+' | b'-')));
+  if trimmed[end..].starts_with("Infinity") {
+    return if bytes.first() == Some(&b'-') {
+      f64::NEG_INFINITY
+    } else {
+      f64::INFINITY
+    };
+  }
+  let digits = |from: usize| {
+    bytes[from..]
+      .iter()
+      .take_while(|b| b.is_ascii_digit())
+      .count()
+  };
+  let whole = digits(end);
+  end += whole;
+  let mut fraction = 0;
+  if bytes.get(end) == Some(&b'.') {
+    fraction = digits(end + 1);
+    // A trailing point belongs to the number only after digits: `5.` is 5.
+    if whole > 0 || fraction > 0 {
+      end += 1 + fraction;
+    }
+  }
+  if whole == 0 && fraction == 0 {
+    return f64::NAN;
+  }
+  if matches!(bytes.get(end), Some(b'e' | b'E')) {
+    let sign = usize::from(matches!(bytes.get(end + 1), Some(b'+' | b'-')));
+    let exponent = digits(end + 1 + sign);
+    if exponent > 0 {
+      end += 1 + sign + exponent;
+    }
+  }
+  trimmed[..end].parse().unwrap_or(f64::NAN)
 }
 
 /// Print `value` as ECMAScript `Number::toString` does. Values JSON cannot
@@ -214,6 +284,44 @@ mod tests {
     assert_eq!(serde_json::to_string(&JsNum::coins(1))?, "1e-8");
     assert_eq!(serde_json::to_string(&JsNum::coins(0))?, "0");
     Ok(())
+  }
+
+  #[test]
+  fn json_values_are_printed_as_javascript_prints_them() -> Result<(), serde_json::Error> {
+    let value: serde_json::Value = serde_json::from_str(
+      r#"{"a":1.00000000,"b":[105.0,0.00000546,"x",null,true],"c":{"d":5e2}}"#,
+    )?;
+    assert_eq!(
+      serde_json::to_string(&super::JsValue(&value))?,
+      r#"{"a":1,"b":[105,0.00000546,"x",null,true],"c":{"d":500}}"#
+    );
+    Ok(())
+  }
+
+  #[test]
+  fn parse_float_reads_the_longest_numeric_prefix() {
+    use super::js_parse_float;
+    assert_eq!(js_parse_float("2592096"), 2_592_096.0);
+    assert_eq!(js_parse_float(" 2592096 "), 2_592_096.0);
+    assert_eq!(js_parse_float("+12"), 12.0);
+    assert_eq!(js_parse_float("-1"), -1.0);
+    assert_eq!(js_parse_float("5abc"), 5.0);
+    assert_eq!(js_parse_float("1e3"), 1000.0);
+    assert_eq!(js_parse_float("16616e2"), 1_661_600.0);
+    assert_eq!(js_parse_float("1e"), 1.0);
+    assert_eq!(js_parse_float("1e+"), 1.0);
+    assert_eq!(js_parse_float("2592096.5"), 2_592_096.5);
+    assert_eq!(js_parse_float("5."), 5.0);
+    assert_eq!(js_parse_float(".5"), 0.5);
+    // No radix prefix: the number ends at the `x`.
+    assert_eq!(js_parse_float("0x10"), 0.0);
+    assert_eq!(js_parse_float("Infinity"), f64::INFINITY);
+    assert_eq!(js_parse_float("-Infinityx"), f64::NEG_INFINITY);
+    assert!(js_parse_float("abc").is_nan());
+    assert!(js_parse_float("NaN").is_nan());
+    assert!(js_parse_float(".").is_nan());
+    assert!(js_parse_float("-").is_nan());
+    assert!(js_parse_float("").is_nan());
   }
 
   #[test]

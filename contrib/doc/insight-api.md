@@ -107,18 +107,25 @@ None of these is ported. The index holds what they need (`address_stats`, `addre
 
 ### Governance
 
-None of these is ported. Insight forwards each to a node RPC.
+Insight forwards each of these to a node RPC and reshapes some of the answers. Here the read routes are answered from what the governance refresh keeps in live state, so they need `[live] enable_governance`. They answer `503` until the first refresh has finished, because before it "unknown object" would not be true.
 
-| Route | Node RPC | Notes |
+| Route | Status | Source in Hyphen |
 | --- | --- | --- |
-| `GET /gobject/list[/:filter]` | `gobject list` | The daemon already keeps governance objects in live state; this could be served from there |
-| `GET /gobject/get/:hash` | `gobject get` | As above |
-| `GET /gobject/votes/:hash`, `/gobject/votes/current/:hash` | `gobject getvotes`, `getcurrentvotes` | Votes are in live state too |
-| `GET /gobject/info` | `getgovernanceinfo` | Needs the node |
-| `GET /gobject/count` | `gobject count` | Needs the node |
-| `GET /gobject/check/:hexdata`, `/gobject/deserialize/:hexdata` | `gobject check`, `deserialize` | Needs the node |
-| `POST /gobject/submit` | `gobject submit` | A write; needs the node |
-| `GET /governance/budget/:blockindex` | `getsuperblockbudget` | Needs the node |
+| `GET /gobject/list[/:filter]` | ported | The proposals in live state that the node counts as valid, in the node's order. `trigger` lists triggers; any other filter lists proposals, as in Insight |
+| `GET /gobject/get/:hash` | ported | The object in live state, with the node's errors for a malformed or unknown hash. The valid, delete and endorsed tallies are always zero |
+| `GET /gobject/votes/current/:hash` | ported | The object's current votes in live state, put back into the node's order |
+| `GET /gobject/info` | ported | The node's `getgovernanceinfo`, read with every governance refresh |
+| `GET /gobject/count` | ported | The node's `gobject count`, read with every governance refresh |
+| `GET /governance/budget/:blockindex` | ported, mainnet only | Computed from the height and mainnet's subsidy schedule. On another network it answers `503`: the daemon is not told that network's parameters |
+| `GET /gobject/votes/:hash` | not ported | Broken on the live service: the node no longer has `gobject getvotes`, so every call is answered `400` with the node's help text |
+| `GET /gobject/check/:hexdata`, `/gobject/deserialize/:hexdata` | not ported | The node validates or re-prints the caller's data. Both could be computed without the node, but its JSON reader and every message of its proposal check would have to be reproduced |
+| `POST /gobject/submit` | not ported | A write; needs the node, like `/tx/send` |
+
+How the answers are shaped:
+
+- `/gobject/list` and `/gobject/get` are built by Insight from the node's answer: `DataObject` holds seven members of the object's data (`end_epoch`, `name`, `payment_address`, `payment_amount`, `start_epoch`, `type`, `url`), each only when the data has it. A trigger has one of them, so it shows as `{"type":2}`
+- `/gobject/votes/current`, `/gobject/info`, `/gobject/count` and `/governance/budget` are the node's JSON-RPC reply passed on whole: `{"result":...,"error":null,"id":<number>}`. The `id` is a number below 100000 that Insight's RPC client draws at random for each call. It is drawn at random here too
+- Live state receives objects and votes sorted by hash. The node's order is restored: objects by their hash as stored (the displayed hex read from its end), votes by the voting masternode's collateral outpoint and then by signal
 
 ### Other Routes
 
@@ -147,11 +154,15 @@ These are differences in what a client can observe on the ported routes.
 - **A reorganisation during a request answers `503`** with `Chain reorganised during the request, try again`. A block or transaction answer is assembled from several reads of the index; when the block at that height changed between them, the request fails instead of mixing two branches
 - **`known_block` in `getBestChainLock` is about the index**: it says whether Hyphen has indexed the locked block. The node's own value can be `true` a moment earlier
 - **`txlock` follows the lock's block, not only its height.** When the index holds a different block at the locked height, nothing on the indexed branch is reported as locked
+- **Governance is as of the last refresh.** Insight asks the node on every request and caches `info` and `count` briefly; here objects, votes, `info` and `count` are as old as the last governance refresh (`governance_refresh_secs`, sooner when the node announces an object or vote)
+- **The valid, delete and endorsed tallies in `/gobject/get` are fixed at zero.** Proposals are voted on with the funding signal; the others are unused in practice. A proposal that does carry such a vote shows it on Insight and not here. `/gobject/votes/current` still lists the vote itself
+- **Only proposals have their votes kept.** Triggers exist in the days before a superblock; they are listed and shown, but `/gobject/votes/current` for a trigger answers with an empty `result`
+- **An object whose data is not JSON is left out of `/gobject/list`.** Insight fails the whole request on such an object
 - **Express conveniences are not reproduced**: `ETag` and `304` answers, case-insensitive paths, the optional trailing slash, and the `X-Powered-By` header
 - **No rate limiter and no `Cache-Control`.** Insight's limiter (`429`) and its optional cache headers belong to the deployment; the nginx in `contrib/deploy` limits requests
 - **A negative `pageNum`** is read as page zero
 
-Not yet compared with the node, because no recorded answer covers them: the names of uncommon script opcodes, and `vin[].addr` for an input that spends a pay-to-pubkey output.
+Not yet compared with the node, because no recorded answer covers them: the names of uncommon script opcodes, `vin[].addr` for an input that spends a pay-to-pubkey output, and a trigger on the governance routes (none existed when the answers were recorded; what is served follows from Insight's code).
 
 ## How It Is Checked
 
@@ -160,6 +171,8 @@ The tests in `pkgs/daemon/src/insight` hold answers recorded from the live servi
 - Mainnet block 2585009 as Insight served it (the raw block, the block summary and both pages of `/txs?block=`) is stored under `insight/fixtures`. The tests rebuild the index rows from those answers, serve the pages, and compare them byte for byte. This covers the coinbase with its `cbTx`, thirteen transactions with 67 inputs and 61 outputs, script notation, amounts, spent outputs and ChainLock state
 - Block 100 covers the early chain: a pay-to-pubkey coinbase, the first reward era, and a block without a pool
 - The status routes, the error bodies, the JSONP wrapper, the `404` body and the CORS headers are each compared with the recorded answer for the same request
+- Governance starts from the node's side: what the mainnet node answered to `gobject list all proposals` and `gobject get`, the calls the refresh makes, was recorded in the same moment as Insight's answers (block 2585088, 28 proposals). The tests put the node's answers through the refresh's own row builder and expect Insight's `/gobject/list` and `/gobject/get` byte for byte, and `/gobject/votes/current`, `/gobject/info` and `/gobject/count` byte for byte up to the `id`
+- The superblock budget is compared with Insight's answer at thirty heights: before the first superblock, on both sides of each yearly decline and of the height from which the share doubled, and far beyond the tip. The ways a height can be written or be refused are each compared with the recorded answer
 
 What the tests cannot show is that the index rows Hyphen builds from a real chain are the rows the tests assume. That needs a synced instance next to an Insight host and a comparison of the two over a list of paths.
 
@@ -173,6 +186,6 @@ In the order a drop-in replacement needs it:
 4. **Sending transactions.** `POST /tx/send` and `/tx/sendix` need `sendrawtransaction` on the node, with the node's error codes passed back. REST handlers have no route to the node today, by design, so this needs a decision on where a write path lives
 5. **`/blocks`**, once `hyphen-db` can list blocks by time range
 6. **The remaining special-transaction objects**, each checked against a recorded answer of its type
-7. **Governance, sporks and `/messages/verify`**
+7. **Sporks and `/messages/verify`**, and of governance `/gobject/check`, `/gobject/deserialize` and, with the write path of point 4, `/gobject/submit`
 8. **The socket.io events**, if any client still depends on them
 9. **`spentHeight` in one read.** `hyphen-db` knows the spend height of an output; carrying it on the output row would save a lookup per spent output
