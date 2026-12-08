@@ -160,7 +160,7 @@ pub(crate) fn parse_hash(hash_hex: &str) -> Option<HyDbHash> {
   HyDbHash::from_slice(&bytes).ok()
 }
 
-async fn tip_height(state: &AppState) -> Result<u32, InsightError> {
+pub(super) async fn tip_height(state: &AppState) -> Result<u32, InsightError> {
   state
     .hydb()?
     .status()

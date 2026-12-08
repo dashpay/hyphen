@@ -1536,6 +1536,7 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "axum",
+ "base58ck",
  "bitcoin-consensus-encoding",
  "bitcoin-units",
  "bytes",

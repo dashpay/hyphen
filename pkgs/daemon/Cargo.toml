@@ -21,6 +21,7 @@ daemon = [
   "wire",
   "dep:async-trait",
   "dep:axum",
+  "dep:base58ck",
   "dep:bitcoin-consensus-encoding",
   "dep:bitcoin-units",
   "dep:bytes",
@@ -56,6 +57,7 @@ wire = []
 [dependencies]
 async-trait        = { version = "0.1", optional = true }
 axum               = { version = "0.8", optional = true }
+base58ck           = { version = "0.5", optional = true } # already in the tree through dash-script; the Insight layer needs its decode errors
 bytes              = { version = "1", optional = true }
 clap               = { version = "4", features = ["derive"], optional = true }
 bitcoin-consensus-encoding = { version = "1.3", default-features = false, features = ["alloc"], optional = true }

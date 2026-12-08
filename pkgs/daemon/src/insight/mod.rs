@@ -17,10 +17,12 @@
 //! here asks the node at request time. `contrib/doc/insight-api.md` lists
 //! every Insight route, where its data comes from, and what is not ported.
 
+mod addr;
 mod asm;
 mod block;
 mod fixed;
 mod gov;
+mod nodesort;
 mod num;
 mod pools;
 mod status;
@@ -70,6 +72,7 @@ pub(crate) fn router(state: AppState) -> Router {
     .route("/tx/{txid}", get(tx::show))
     .route("/rawtx/{txid}", get(tx::show_raw))
     .route("/txs", get(tx::list))
+    .merge(addr::routes())
     .route("/masternodes/list", get(fixed::masternodes))
     .route("/masternodes/validate/{payee}", get(fixed::masternodes))
     .route("/utils/estimatefee", get(fixed::estimate_fee))
@@ -133,6 +136,11 @@ pub(crate) enum InsightError {
   Coded { code: i32, message: String },
   /// `503 <message>` — an error without a code.
   Unavailable(String),
+  /// An error Express answers by itself, outside Insight's error handling: a
+  /// request body it cannot read (`400`, `413`) or a handler that threw
+  /// (`500`). Insight's host prints a page with a stack trace; here the body
+  /// is the first line of it.
+  Express { status: StatusCode, message: String },
 }
 
 impl InsightError {
@@ -147,12 +155,20 @@ impl InsightError {
     Self::Unavailable(message.into())
   }
 
+  pub(crate) fn express(status: StatusCode, message: impl Into<String>) -> Self {
+    Self::Express {
+      status,
+      message: message.into(),
+    }
+  }
+
   /// The status and body text of this error.
   pub(crate) fn parts(&self) -> (StatusCode, String) {
     match self {
       Self::NotFound => (StatusCode::NOT_FOUND, "Not found".to_owned()),
       Self::Coded { code, message } => (StatusCode::BAD_REQUEST, format!("{message}. Code:{code}")),
       Self::Unavailable(message) => (StatusCode::SERVICE_UNAVAILABLE, message.clone()),
+      Self::Express { status, message } => (*status, message.clone()),
     }
   }
 }
@@ -346,12 +362,33 @@ pub(crate) mod testing {
 
   /// Send one request through the router as it is mounted in the daemon.
   pub(crate) async fn call(state: AppState, method: &str, path: &str) -> Answer {
-    let app = axum::Router::new().nest(super::ROUTE_PREFIX, super::router(state));
     let request = Request::builder()
       .method(method)
       .uri(format!("{}{path}", super::ROUTE_PREFIX))
       .body(Body::empty())
       .expect("request");
+    send(state, request).await
+  }
+
+  /// Send one POST with a body, and a content type when one is given.
+  pub(crate) async fn post(
+    state: AppState,
+    path: &str,
+    content_type: Option<&str>,
+    body: &str,
+  ) -> Answer {
+    let mut request = Request::builder()
+      .method("POST")
+      .uri(format!("{}{path}", super::ROUTE_PREFIX));
+    if let Some(content_type) = content_type {
+      request = request.header("content-type", content_type);
+    }
+    let request = request.body(Body::from(body.to_owned())).expect("request");
+    send(state, request).await
+  }
+
+  async fn send(state: AppState, request: Request<Body>) -> Answer {
+    let app = axum::Router::new().nest(super::ROUTE_PREFIX, super::router(state));
     let response = app.oneshot(request).await.expect("response");
     let status = response.status();
     let content_type = response
