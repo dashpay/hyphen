@@ -40,6 +40,7 @@ use serde_json::Value;
 pub struct LiveState {
   chainlock: SingletonCell<ChainLockSnapshot>,
   network: SingletonCell<NetworkSnapshot>,
+  sporks: SingletonCell<SporkSnapshot>,
   islock: Shared<crate::live::islock::state::KnownLocks>,
   protx: SingletonCell<ProtxSnapshot>,
   mempool_summary: SingletonCell<MempoolSummary>,
@@ -69,6 +70,15 @@ impl LiveState {
 
   pub fn set_network(&self, snapshot: NetworkSnapshot) {
     self.network.set(snapshot);
+  }
+
+  /// The node's spork values as last read, or `None` before the first read.
+  pub fn sporks(&self) -> Option<Arc<SporkSnapshot>> {
+    self.sporks.get()
+  }
+
+  pub fn set_sporks(&self, snapshot: SporkSnapshot) {
+    self.sporks.set(snapshot);
   }
 
   /// Whether an InstantSend lock has been seen for a serialized-endian txid.
@@ -448,6 +458,14 @@ pub struct ChainLockSnapshot {
 #[derive(Debug, Clone)]
 pub struct NetworkSnapshot {
   pub payload: Value,
+  pub updated_at: i64,
+}
+
+/// The node's spork values (`spork show`), read with the network snapshot.
+#[derive(Debug, Clone)]
+pub struct SporkSnapshot {
+  /// Each spork's name and value, in the order the node lists them.
+  pub sporks: Vec<(String, Value)>,
   pub updated_at: i64,
 }
 

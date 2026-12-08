@@ -20,7 +20,6 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::body::Bytes;
 use axum::extract::{Path, RawQuery, State};
@@ -38,7 +37,8 @@ use super::nodesort::{self, Keyed};
 use super::num::JsNum;
 use super::tx::{self, Context, Shape, TxBody};
 use super::{
-  block, db_err, js_parse_int, query_param, reorganised, InsightError, InsightResult, Reply,
+  block, db_err, js_parse_int, query_param, reorganised, unix_now, InsightError, InsightResult,
+  Reply,
 };
 use crate::live::state::MempoolTx;
 use crate::rest::AppState;
@@ -176,7 +176,7 @@ fn check(addresses: &[String]) -> Result<(), InsightError> {
 /// What Insight's address library says against one address, in the order it
 /// tests: the characters, the length, the checksum, the payload, the version.
 /// Two of its messages end in a full stop of their own.
-fn library_fault(address: &str) -> Option<&'static str> {
+pub(super) fn library_fault(address: &str) -> Option<&'static str> {
   if address.is_empty() {
     return Some(
       "Invalid Argument: First argument is required, please include address data. \
@@ -216,7 +216,7 @@ fn library_fault(address: &str) -> Option<&'static str> {
 }
 
 /// What JavaScript's `trim` removes: Unicode white space and line ends.
-fn js_space(c: char) -> bool {
+pub(super) fn js_space(c: char) -> bool {
   c == '\u{feff}' || (c.is_whitespace() && c != '\u{85}')
 }
 
@@ -310,7 +310,7 @@ fn js_slice(len: usize, from: i64, to: i64) -> (usize, usize) {
 /// What a POST carried, as the two body parsers of Insight's host leave it:
 /// a form, a JSON object, or nothing they recognise.
 #[derive(Debug, Default)]
-enum Posted {
+pub(super) enum Posted {
   #[default]
   Nothing,
   Form(Vec<(String, String)>),
@@ -318,7 +318,7 @@ enum Posted {
 }
 
 impl Posted {
-  fn read(headers: &HeaderMap, body: &[u8]) -> Result<Self, InsightError> {
+  pub(super) fn read(headers: &HeaderMap, body: &[u8]) -> Result<Self, InsightError> {
     if body.len() > BODY_LIMIT {
       return Err(InsightError::express(
         StatusCode::PAYLOAD_TOO_LARGE,
@@ -347,6 +347,19 @@ impl Posted {
         url::form_urlencoded::parse(body).into_owned().collect(),
       )),
       _ => Ok(Self::Nothing),
+    }
+  }
+
+  /// One field as the parser left it: text from a form, any JSON value from
+  /// a JSON object. `None` when the body has no such field.
+  pub(super) fn field(&self, name: &str) -> Option<Value> {
+    match self {
+      Self::Nothing => None,
+      Self::Form(fields) => fields
+        .iter()
+        .find(|(key, _)| key == name)
+        .map(|(_, value)| Value::String(value.clone())),
+      Self::Json(fields) => fields.get(name).cloned(),
     }
   }
 
@@ -771,15 +784,6 @@ async fn bodies(
     });
   }
   Ok(bodies)
-}
-
-/// The current time in whole seconds, rounded as `Math.round(Date.now() /
-/// 1000)` rounds it.
-fn unix_now() -> i64 {
-  let millis = SystemTime::now()
-    .duration_since(UNIX_EPOCH)
-    .map_or(0, |elapsed| elapsed.as_millis());
-  i64::try_from((millis + 500) / 1000).unwrap_or(i64::MAX)
 }
 
 /// The range test of the node service's history call, which comes before it

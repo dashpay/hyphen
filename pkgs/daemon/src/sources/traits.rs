@@ -12,6 +12,7 @@ use hyphend::wire::msg::{CoreInfo, RestClientStats};
 
 use super::rpc::{
   BestChainLock, ChainTxStats, MempoolInfo, MempoolTxMap, NetworkInfo, PeerInfo, ProTxListEntry,
+  SporkMap,
 };
 use super::zmq::ZmqEvent;
 
@@ -69,6 +70,9 @@ pub trait RpcSource: Send + Sync + std::fmt::Debug {
 
   /// Read the current peer list.
   async fn get_peer_info(&self) -> Result<PeerInfo, DaemonError>;
+
+  /// Read the current spork values, in the node's order.
+  async fn get_sporks(&self) -> Result<SporkMap, DaemonError>;
 
   /// Read the latest known ChainLock snapshot.
   async fn get_best_chainlock(&self) -> Result<BestChainLock, DaemonError>;

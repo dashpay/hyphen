@@ -259,6 +259,10 @@ mod tests {
       unreachable!("unused in mempool rpc tests")
     }
 
+    async fn get_sporks(&self) -> Result<crate::sources::rpc::SporkMap, DaemonError> {
+      unreachable!("unused in mempool rpc tests")
+    }
+
     async fn get_best_chainlock(&self) -> Result<BestChainLock, DaemonError> {
       unreachable!("unused in mempool rpc tests")
     }

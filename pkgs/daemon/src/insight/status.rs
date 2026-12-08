@@ -4,13 +4,14 @@
 // See the accompanying file LICENSE or https://opensource.org/license/MIT
 //
 
-//! Insight's status routes: `/status`, `/sync`, `/peer` and `/version`.
+//! Insight's status routes: `/status`, `/sync`, `/peer` and `/version`, and
+//! `/sporks`, which is read from the node on the same schedule.
 
 use axum::extract::{RawQuery, State};
 use serde::Serialize;
 use serde_json::Value;
 
-use super::num::JsNum;
+use super::num::{JsNum, JsValue};
 use super::{block, db_err, query_param, InsightError, InsightResult, Reply, INSIGHT_VERSION};
 use crate::rest::AppState;
 use crate::utils::{self, HashEndian};
@@ -291,6 +292,39 @@ fn sync_percentage(height: Option<u32>, node_tip: i64) -> f64 {
   (done / total * 100.0).round()
 }
 
+/// The node's sporks by name, in the node's order, each value printed the
+/// way Insight prints it after parsing.
+#[derive(Debug)]
+struct Sporks<'a>(&'a [(String, Value)]);
+
+impl Serialize for Sporks<'_> {
+  fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.collect_map(self.0.iter().map(|(name, value)| (name, JsValue(value))))
+  }
+}
+
+#[derive(Debug, Serialize)]
+struct SporksEnvelope<'a> {
+  sporks: Sporks<'a>,
+}
+
+/// `GET /sporks`: the node's `spork show`, as the network refresh last read
+/// it.
+///
+/// # Errors
+///
+/// `503` with Insight's own text while no spork values have been read: the
+/// network refresh is switched off, or has not run yet.
+pub(crate) async fn sporks(State(state): State<AppState>) -> InsightResult {
+  let snapshot = state
+    .live_state
+    .sporks()
+    .ok_or_else(|| InsightError::unavailable("Impossible to get Sporks Data"))?;
+  Reply::ok(&SporksEnvelope {
+    sporks: Sporks(&snapshot.sporks),
+  })
+}
+
 /// `GET /peer`. Insight answers with fixed values.
 ///
 /// # Errors
@@ -323,7 +357,7 @@ mod tests {
   use super::super::block::tests::{block_row, GENESIS_HASH, TIP_BITS, TIP_HASH, TIP_HEIGHT};
   use super::super::testing::get;
   use super::sync_percentage;
-  use crate::live::state::{ChainLockSnapshot, NetworkSnapshot};
+  use crate::live::state::{ChainLockSnapshot, NetworkSnapshot, SporkSnapshot};
   use crate::rest::AppState;
 
   /// A state whose index tip is the mainnet block the live samples were
@@ -453,6 +487,74 @@ mod tests {
     );
     let answer = get(state(), "/version").await;
     assert_eq!(answer.body, r#"{"version":"4.0.8"}"#);
+  }
+
+  #[tokio::test]
+  async fn sporks_are_the_nodes_values_in_its_order() {
+    // Recorded: the live service's answer, plain and with a callback. The
+    // snapshot holds the values as the refresh keeps them.
+    let recorded = r#"{"sporks":{"SPORK_2_INSTANTSEND_ENABLED":0,"SPORK_3_INSTANTSEND_BLOCK_FILTERING":0,"SPORK_9_SUPERBLOCKS_ENABLED":0,"SPORK_17_QUORUM_DKG_ENABLED":0,"SPORK_19_CHAINLOCKS_ENABLED":0,"SPORK_21_QUORUM_ALL_CONNECTED":1,"SPORK_23_QUORUM_POSE":0}}"#;
+    let state = state();
+    state.live_state.set_sporks(SporkSnapshot {
+      sporks: [
+        ("SPORK_2_INSTANTSEND_ENABLED", 0),
+        ("SPORK_3_INSTANTSEND_BLOCK_FILTERING", 0),
+        ("SPORK_9_SUPERBLOCKS_ENABLED", 0),
+        ("SPORK_17_QUORUM_DKG_ENABLED", 0),
+        ("SPORK_19_CHAINLOCKS_ENABLED", 0),
+        ("SPORK_21_QUORUM_ALL_CONNECTED", 1),
+        ("SPORK_23_QUORUM_POSE", 0),
+      ]
+      .into_iter()
+      .map(|(name, value)| (name.to_owned(), json!(value)))
+      .collect(),
+      updated_at: 0,
+    });
+    let answer = get(state.clone(), "/sporks").await;
+    assert_eq!(answer.status, StatusCode::OK);
+    assert_eq!(answer.content_type, "application/json; charset=utf-8");
+    assert!(answer.nosniff);
+    assert_eq!(answer.body, recorded);
+
+    let answer = get(state, "/sporks?callback=cb").await;
+    assert_eq!(answer.content_type, "text/javascript; charset=utf-8");
+    assert!(answer.nosniff);
+    assert_eq!(
+      answer.body,
+      format!("/**/ typeof cb === 'function' && cb({recorded});")
+    );
+  }
+
+  #[tokio::test]
+  async fn sporks_print_as_javascript_prints_them() {
+    // Not recorded: a value is printed as JavaScript prints a number, like
+    // every number Insight passes on. A spork that is off holds a date far
+    // ahead.
+    let state = state();
+    state.live_state.set_sporks(SporkSnapshot {
+      sporks: vec![
+        (
+          "SPORK_2_INSTANTSEND_ENABLED".to_owned(),
+          json!(4_070_908_800_u64),
+        ),
+        ("SPORK_19_CHAINLOCKS_ENABLED".to_owned(), json!(1.0)),
+      ],
+      updated_at: 0,
+    });
+    let answer = get(state, "/sporks").await;
+    assert_eq!(
+      answer.body,
+      r#"{"sporks":{"SPORK_2_INSTANTSEND_ENABLED":4070908800,"SPORK_19_CHAINLOCKS_ENABLED":1}}"#
+    );
+  }
+
+  #[tokio::test]
+  async fn sporks_not_read_yet_fail_as_insight_fails() {
+    // The text is Insight's own, from its sources.
+    let answer = get(state(), "/sporks").await;
+    assert_eq!(answer.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(answer.content_type, "text/html; charset=utf-8");
+    assert_eq!(answer.body, "Impossible to get Sporks Data");
   }
 
   #[test]

@@ -11,6 +11,7 @@
   - [Addresses](#addresses)
   - [Governance](#governance)
   - [Other Routes](#other-routes)
+  - [Signed Messages](#signed-messages)
   - [WebSocket Events](#websocket-events)
 - [Known Differences](#known-differences)
 - [How It Is Checked](#how-it-is-checked)
@@ -37,6 +38,7 @@ These hold for every route and are implemented once, in `insight/mod.rs`.
 | --- | --- |
 | JSON answers go through Express's `res.jsonp`: `application/json; charset=utf-8` with `X-Content-Type-Options: nosniff` | Same |
 | A `callback` query parameter turns the answer into JSONP: `/**/ typeof cb === 'function' && cb(<json>);` as `text/javascript`, with the callback name reduced to `[A-Za-z0-9_$.[\]]` | Same |
+| One route, `/messages/verify`, answers through `res.json` instead: plain JSON whatever the request says about a callback, and without the `nosniff` header | Same |
 | Errors are plain text as `text/html`: `404 Not found`, `400 <message>. Code:<code>` for an error the node reported with a code, `503 <message>` for one without | Same. The node's messages and codes are reproduced for the cases listed under each route. A storage failure is a `503` |
 | An unknown path, or a known path with a method no route takes, answers `404` with `{"status":404,"url":"<original url>","error":"Not found"}` | Same |
 | Every response carries `Access-Control-Allow-Origin: *`, `-Methods: GET, HEAD, PUT, POST, OPTIONS` and Insight's `-Headers` list. `OPTIONS` answers `204` with no body | Same. Hyphen's `[api] cors_origin` setting does not apply under `/insight-api` |
@@ -69,18 +71,39 @@ Status of each route: **ported** means it is served and tested against answers r
 | `GET /rawblock/:blockHash` | ported | Stored raw block |
 | `GET /block-index/:height` | ported | `blocks`. `parseInt` semantics; the node's `-1` and `-8` errors |
 | `GET /block-headers/:blockIdentifier[/:nbOfBlock]` | ported | `blocks`, read height by height; `medianTime` from the eleven blocks ending at each header. 25 headers by default, 250 at most |
-| `GET /blocks?blockDate=&startTimestamp=&limit=` | not ported | Needs a block query by time range in `hyphen-db` (`idx_blocks_time` exists; no query uses it for a range) |
+| `GET /blocks?blockDate=&startTimestamp=&limit=` | ported | `blocks`, selected by block time, and for each block listed the input script of its first transaction for `poolInfo`. See [below](#blocks-of-a-day) |
 
 `reward` is Insight's own formula, evaluated from the previous block's difficulty and height. It is not what the block paid out, and it is reproduced as it is.
 
 `poolInfo` uses Insight's `pools.json`, copied unchanged, with Insight's matching: search strings in table order, read as regular expressions.
 
+#### Blocks of a Day
+
+`/blocks` lists the blocks whose time lies between the start of `blockDate` and the same time a day later, both ends included. Without `blockDate` the day is today (UTC); `startTimestamp` takes the place of the later end. Insight gets the list from the node's timestamp index and then works on it in a fixed order, which is repeated here step for step:
+
+- The node orders the blocks by time and, for equal times, by the hash as stored (the displayed hex read from its end). Insight turns that list round, keeps the first `limit` entries (200 unless given) and sorts what is left by height. Block times do not rise with height, so the blocks kept are the newest by time, not the highest. Of mainnet's blocks up to the time of block 100, the three kept are 100, 98 and 97
+- `limit` is read with `parseInt`. A value that is no number cuts nothing; zero lists nothing and still reports `more`; a negative value drops that many blocks from the old end
+- `pagination.next` is the date of the window's later end, `prev` the day before `blockDate`, `currentTs` the later end less one second, and `current` the `blockDate` as it was sent. `moreTs` appears with `more` and is always the window's later end: Insight means it to be the time of the oldest block listed and never changes it
+- The genesis block is never listed. The node's index leaves it out
+
+Refusals, with Insight's and the node's texts:
+
+| Case | Answer |
+| --- | --- |
+| `blockDate` has no `dddd-dd-dd` in it | `503 Please use yyyy-mm-dd format` |
+| A date JavaScript cannot read, such as month 13: the node is asked with no number | `400 JSON value is not an integer as expected. Code:-1` |
+| A bound that does not fit 32 bits, from a date before 1901 or after 2038 or from `startTimestamp` | `400 JSON integer out of range. Code:-1` |
+
+A day of the month up to 31 is taken for every month and runs on into the next one (`2014-02-30` is 2 March), as it does in the JavaScript engine Insight runs on.
+
+The index has no read by time, so the window is found on height. A block is later than the median time of the eleven blocks before it, and that median never falls; a search over heights therefore finds the highest block that can lie in the window. From there the blocks are read downwards until the median of eleven blocks is more than a day before the window's start, or until the blocks that survive `limit` are known. A window of one day costs about two days of block rows wherever the day lies in the chain, and two reads per block listed for `poolInfo`.
+
 ### Transactions
 
 | Route | Status | Source in Hyphen |
 | --- | --- | --- |
-| `GET /tx/:txid` | partial | Transaction index, with all inputs and outputs however many there are. Gaps: transactions still in the mempool answer `404`; of the special-transaction objects only `cbTx` is built |
-| `GET /rawtx/:txid` | partial | Cut from the stored raw block. Mempool transactions answer `404` |
+| `GET /tx/:txid` | partial | Transaction index, with all inputs and outputs however many there are. A transaction the index does not have is looked for in the live mempool view. Gap: of the special-transaction objects only `cbTx` is built |
+| `GET /rawtx/:txid` | ported | Cut from the stored raw block; for a transaction in the mempool view, the bytes the node sent |
 | `GET /txs?block=&pageNum=` | ported | As `/tx`, ten per page |
 | `GET /txs?address=&pageNum=` | ported | The address's transactions, mempool first, then mined newest first, ten per page; see [Addresses](#addresses). `block` wins when both are given. Insight does not check the address on this route, so every address the node would not take is `Invalid address. Code:-5` |
 | `POST /tx/send`, `POST /tx/sendix` | not ported | Needs a way to hand a transaction to the node; see [Remaining Work](#remaining-work) |
@@ -92,6 +115,7 @@ Fields of a transaction and where they come from:
 - `vout[].spentHeight` is read from the spending transaction's own row, one lookup per spent output
 - `type`, `extraPayloadSize`, `extraPayload` and `cbTx` are decoded from the stored raw block
 - `txlock` is true when the block is at or below the best ChainLock the daemon knows, or the daemon has seen an InstantSend lock for the transaction
+- A transaction still in the mempool has `blockheight: -1` and `confirmations: 0`, neither `blockhash` nor `blocktime`, and the time of the request as `time`, because the node gives none for it. The index is asked first, so a transaction that was just mined and is still in the mempool view shows as mined
 
 ### Addresses
 
@@ -158,9 +182,32 @@ How the answers are shaped:
 | --- | --- | --- |
 | `GET /masternodes/list`, `GET /masternodes/validate/:payee` | ported | Insight's fixed deprecation notice |
 | `GET /utils/estimatefee` | ported | The live service answers every call with the node's `Method not found. Code:-32601`, because the node removed `estimatefee`. So does this layer |
-| `GET /sporks` | not ported | `spork show` on the node |
+| `GET /sporks` | ported | The node's `spork show`, read by the live network refresh on its schedule and kept in the node's order. Needs `[live] enable_network`; until the first read the answer is Insight's own `503 Impossible to get Sporks Data` |
 | `GET /currency` | not ported | Insight fetches exchange rates from a third party every ten minutes |
-| `GET /messages/verify`, `POST /messages/verify` | not ported | Verifies a signed message against an address; needs public-key recovery |
+| `GET /messages/verify`, `POST /messages/verify` | ported | Computed from the request alone; see [Signed Messages](#signed-messages) |
+
+### Signed Messages
+
+`/messages/verify` takes `address`, `signature` and `message` from the query string, or from the form or JSON body of a POST, where a value of the body goes before the same value of the query string. It answers `{"result":true}` when the signature is that of the message by the key of the address, and `{"result":false}` when it is not. The code is in `insight/message.rs`.
+
+Insight hands the three values to its key library (`Message.verify` of dashcore-lib), and the answer is the library's. Its steps are repeated in its order, each with its refusal:
+
+| Case | Answer |
+| --- | --- |
+| One of the three values is missing | `400 Missing parameters (expected "address", "signature" and "message"). Code:1` |
+| `message` is not text, which a JSON body allows | `400 Unexpected error: Invalid Argument: First argument should be a string. Code:1` |
+| `address` or `signature` is empty, or `signature` is not text | `400 Unexpected error: Invalid Argument. Code:1` |
+| The library cannot read the address | `400 Unexpected error: <reason>. Code:1`, with the reasons listed under [Addresses](#addresses) |
+| The first byte of the signature is not 27 to 34 | `400 Unexpected error: Invalid Argument: Error: i must be 0, 1, 2, or 3. Code:1` |
+| The signature has fewer than 33 bytes, or fewer than 65 | The same with `r must be 32 bytes`, or `s must be 32 bytes` |
+| No point of the curve has the signature's `r` as its x | `400 Unexpected error: Invalid X. Code:1` |
+| The key works out to the point at infinity | `400 Unexpected error: Point cannot be equal to Infinity. Code:1` |
+| The key's address is another one, or the address given is a script's | `{"result":false}` |
+
+- The signature is base64 as Node.js reads it: a character outside the alphabet is passed over, and the first `=` ends the text. A `+` sent unescaped in a query string arrives as a blank and is lost that way, in Insight as here
+- The address may be of mainnet or of testnet whatever network the daemon follows, because the library knows both. The key's address is formed for the same network
+- A signature of 65 bytes may be followed by more; they are ignored. A high `s` is accepted
+- The key is not recovered with a library call that refuses numbers out of range. Insight's library reduces `r` and `s` where it uses them, so a signature of such numbers still ends in `false` or in one of the last two refusals; the same arithmetic is done here, on the primitives library's point and scalar operations
 
 ### WebSocket Events
 
@@ -171,8 +218,15 @@ Insight's host also serves socket.io. Clients join the room `inv` and receive `t
 These are differences in what a client can observe on the ported routes.
 
 - **The tip is the index tip.** Everything is as of the last block Hyphen has indexed, which trails the node by the time one block takes to ingest
-- **Mempool transactions are not visible** on `/tx` and `/rawtx` yet. Insight shows them with `blockheight: -1` and `confirmations: 0`
-- **Blocks off the main chain answer `404`.** Insight serves an orphaned block with `confirmations: -1` and `isMainChain: false`
+- **A mempool transaction is visible on `/tx` and `/rawtx` while the daemon's mempool view holds it.** The view is the window of recent transactions described below for the address routes. A transaction that has left the window, or any with `[live] enable_mempool` off, answers `404` until it is mined. Insight asks the node, which knows its whole mempool
+- **`txlock` of a mempool transaction is the state at the time of the request.** Insight keeps what the node said about a transaction until the next block, so one it was first asked for before its InstantSend lock arrived stays `txlock: false` there until it is mined
+- **Blocks off the main chain answer `404`**, and `/blocks` lists none. Insight serves an orphaned block with `confirmations: -1` and `isMainChain: false`. Whether its `/blocks` lists one depends on what the node's timestamp index keeps of a block that left the chain, which was not looked into
+- **`blockDate` is read in fewer spellings.** Insight gives the text to JavaScript's date parser. Read here are `yyyy-mm-dd`, the same followed by `T`, a time of day and an optional `Z` or offset, and a plain date with blanks around it. The engine's older, lenient parser takes more: `2014-01-19 12:00`, `2014-01-19,`, a year of five digits. Those are answered here as a date that cannot be read, `400 JSON value is not an integer as expected. Code:-1`
+- **A time of day without an offset is taken as UTC**, and so is a date with blanks around it. JavaScript reads both as local time, so Insight's answer depends on the time zone of its host, which was not determined
+- **`/blocks` reads at most 20,000 blocks for one request** and answers `503 Time range holds more blocks than one request reads here` beyond that. It takes a window of weeks together with a `limit` that cuts nothing to get there; with a `limit` the read stops once the blocks to list are known. Insight has no such limit
+- **A block dated more than a day ahead of the blocks that follow it would be missing from `/blocks`.** The window is found from block times, as described under [Blocks of a Day](#blocks-of-a-day). The node refuses a block more than two hours ahead of its own clock, so none is expected
+- **Sporks are as old as the last network refresh** (`network_refresh_secs`, fifteen seconds unless set). Insight asks the node on the first request after each block and repeats that answer until the next block
+- **`/messages/verify` reads plain values.** Express also builds lists and objects from keys written with brackets (`address[]=`), and a list from a key named twice; here a key with brackets is another name, so the value counts as missing, and of a key named twice the first value is read. A value of a JSON body that is not text is handled as the library handles it, except an object that names a `network` of its own. A character beyond U+FFFF in the signature cuts the decoding short in Node.js; here it is passed over like any other character outside the alphabet
 - **Special-transaction objects other than `cbTx` are missing**: `proRegTx`, `proUpServTx`, `proUpRegTx`, `proUpRevTx`, `qcTx` and `mnhfTx`. `type`, `extraPayloadSize` and `extraPayload` are present for all of them
 - **`txlock` depends on what the daemon has seen.** A transaction mined before the daemon's ChainLock start, or with the ChainLock overlay off, reports `false` unless its InstantSend lock was seen
 - **Markup in a request value is escaped in the error that quotes it.** Insight's errors are `text/html` and quote what the caller sent as it came, so a crafted link can put markup on the service's origin. Here `&`, `<` and `>` in the quoted value are escaped. No well-formed hash, height or address contains them
@@ -192,9 +246,9 @@ These are differences in what a client can observe on the ported routes.
 - **`/utxopage` with a window the node service refuses answers `503`** with the assertion's text (`from` equal to `to`, or `fromHeight` not below `toHeight`). No answer of Insight's is recorded for these windows
 - **A POST without a usable `addrs` answers `500` with one line**, such as `TypeError: Cannot read properties of undefined (reading 'split')`. Insight's handler throws there and Express prints a page with the stack trace. A body that is not JSON answers `400`, one above 100 kB `413`, likewise with one line
 - **An address with a character outside Latin-1** is always `Checksum mismatch`. Insight's decoder does not refuse such a character; it decodes garbage, which for a string of a few characters can fail the length test first
-- **The body of a GET request is ignored**, and a compressed request body is not unpacked. Insight reads `addrs` and the paging options from either
+- **The body of a GET request is ignored**, and a compressed request body is not unpacked. Insight reads `addrs`, the paging options and the three values of `/messages/verify` from either
 
-Not yet compared with the node, because no recorded answer covers them: the names of uncommon script opcodes; `vin[].addr` for an input that spends a pay-to-pubkey output; a trigger on the governance routes (none existed when the answers were recorded; what is served follows from Insight's code); every answer with a mempool transaction in it (built from the Insight sources); two unspent outputs of one address at the same height; and the heap sort the node's sort falls back to on input built to defeat it.
+Not yet compared with the node, because no recorded answer covers them: the names of uncommon script opcodes; `vin[].addr` for an input that spends a pay-to-pubkey output; a trigger on the governance routes (none existed when the answers were recorded; what is served follows from Insight's code); a mempool transaction on the address routes, and one that is a special transaction or spends another mempool transaction's output (the one recorded is a plain payment of mined outputs); two unspent outputs of one address at the same height; the heap sort the node's sort falls back to on input built to defeat it; on `/blocks`, a `limit` that is zero, negative or no number, a bound that does not fit 32 bits, and two blocks of one height; and on `/messages/verify`, every refusal but the four that were recorded (the others follow a model of the library that gives the recorded answers).
 
 ## How It Is Checked
 
@@ -211,6 +265,11 @@ The tests in `pkgs/daemon/src/insight` hold answers recorded from the live servi
   - two addresses with 360 unspent outputs at heights they mostly share, recorded in both orders of the two, which pins the node's unstable sort
   - the address of the key that the coinbase of block 1000 pays to, whose unspent output shows the pay-to-pubkey script it has and not the address's
 - `fixtures/mainnet-addr-answers.json` holds 73 recorded requests whose answers do not depend on the tip, among them every address refusal; one test replays them all and compares status, content type and body
+- `/blocks` is checked where block times are out of step with heights, in the first hour of mainnet. The sixty newest blocks up to the time of block 100 were recorded, and then the same window cut to 32 and to 3 blocks. The tests rebuild the index rows from the first answer and expect the other two byte for byte: among 32, block 68 stands in for block 70, and the three are 100, 98 and 97. Three blocks share one second there, so the cuts also pin the order of equal times, which was read from the node's sources. Further recordings, each expected byte for byte: the two newest blocks of 2014-01-19 out of its hundred newest; the three newest of 2026-12-07 with their pools, the coinbase of each read from the block as the service served it raw; a request without a date, at the time it was made, where the coinbase scripts are stand-ins that carry each pool's tag; the empty window that ends at the genesis block's own second; and the two refusals of a bad date
+- A made-up chain of 6,000 blocks, some dated early and some sharing a time, is listed through windows of several kinds and compared with a plain sort of all its blocks; one of 60,000 blocks shows that a day near the start of the chain costs fewer than 2,500 block rows, not the chain
+- `/messages/verify` starts from nine recorded answers: the key library's own test vector, the same against another address and with a callback, a request without the values, an uncompressed key posted as a form, a compressed key with a message outside ASCII posted as JSON, an address with a bad checksum, and three signatures the library refuses or wraps round. A step-by-step model of the library, written in Python from its sources, gives the recorded answers. `fixtures/message-verify-model.json` holds 32 cases with the model's answers, seven of them recorded, among them numbers no signer produces, and one test expects them all
+- `/sporks` is the recorded answer, plain and wrapped in a callback
+- A transaction was recorded on `/tx` and `/rawtx` while it waited in the mempool. The tests rebuild the mempool view's row from the two answers and expect both back byte for byte, with the recorded moment in place of `time`
 
 What the tests cannot show is that the index rows Hyphen builds from a real chain are the rows the tests assume. That needs a synced instance next to an Insight host and a comparison of the two over a list of paths.
 
@@ -220,10 +279,11 @@ In the order a drop-in replacement needs it:
 
 1. **Compare against a synced instance**, and keep the comparison as a script that can be rerun before a release
 2. **Address reads by offset.** The address routes walk the index's cursors to reach an offset and read every history row to merge several addresses. A read of `address_txs` by offset, a count of distinct transactions over several addresses, and a merged read would remove the row limits under [Known Differences](#known-differences) and most of the cost
-3. **Mempool transactions** on `/tx` and `/rawtx`, from the live mempool view. The JSON of one is already built for the address routes
-4. **Sending transactions.** `POST /tx/send` and `/tx/sendix` need `sendrawtransaction` on the node, with the node's error codes passed back. REST handlers have no route to the node today, by design, so this needs a decision on where a write path lives
-5. **`/blocks`**, once `hyphen-db` can list blocks by time range
-6. **The remaining special-transaction objects**, each checked against a recorded answer of its type
-7. **Sporks and `/messages/verify`**, and of governance `/gobject/check`, `/gobject/deserialize` and, with the write path of point 4, `/gobject/submit`
-8. **The socket.io events**, if any client still depends on them
+3. **Sending transactions.** `POST /tx/send` and `/tx/sendix` need `sendrawtransaction` on the node, with the node's error codes passed back. REST handlers have no route to the node today, by design, so this needs a decision on where a write path lives
+4. **The remaining special-transaction objects**, each checked against a recorded answer of its type
+5. **Of governance** `/gobject/check`, `/gobject/deserialize` and, with the write path of point 3, `/gobject/submit`
+6. **`/currency`**, which needs a source of exchange rates
+7. **The socket.io events**, if any client still depends on them
+8. **A read of blocks by time.** `/blocks` finds its window on height and reads two days of block rows for one day. A read on `idx_blocks_time` in `hyphen-db`, ordered as the node orders its timestamp index, would do it in one query and remove the row limit and the assumption about block times under [Known Differences](#known-differences). The coinbase script on the block row would save the two reads per block for `poolInfo`
 9. **`spentHeight` in one read.** `hyphen-db` knows the spend height of an output; carrying it on the output row would save a lookup per spent output
+10. **A message digest from the primitives library.** `/messages/verify` hashes the signed message with the hash library the primitives crates are built on, because they keep their own function for it private. Once they export it, the daemon's direct dependency on `bitcoin_hashes` can go

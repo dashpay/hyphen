@@ -12,7 +12,7 @@ use serde_json::json;
 
 use crate::error::DaemonError;
 use crate::lifecycle::Lifecycle;
-use crate::live::state::{LiveState, NetworkSnapshot};
+use crate::live::state::{LiveState, NetworkSnapshot, SporkSnapshot};
 use crate::live::stream::{LiveEvent, StreamHub};
 use crate::live::warn;
 use crate::policy::api::API_REFRESH_WARN_INTERVAL_SECS;
@@ -45,6 +45,27 @@ pub async fn refresh_once(
   Ok(())
 }
 
+/// Refresh the in-RAM spork values once from node JSON-RPC.
+///
+/// The sporks are a network-wide setting the node holds, so they are read on
+/// the network snapshot's schedule. They are kept apart from that snapshot,
+/// whose shape is part of `/api/v1`.
+///
+/// # Errors
+///
+/// Returns `DaemonError::RestSource` when the RPC request fails.
+pub async fn refresh_sporks_once(
+  live_state: &LiveState,
+  rpc: &dyn RpcSource,
+) -> Result<(), DaemonError> {
+  let sporks = rpc.get_sporks().await?;
+  live_state.set_sporks(SporkSnapshot {
+    sporks,
+    updated_at: now_epoch_secs(),
+  });
+  Ok(())
+}
+
 /// Periodically refresh the in-RAM network snapshot until shutdown.
 pub async fn refresh_loop(
   live_state: Arc<LiveState>,
@@ -60,6 +81,17 @@ pub async fn refresh_loop(
         std::time::Duration::from_secs(API_REFRESH_WARN_INTERVAL_SECS),
         |suppressed| {
           tracing::warn!(suppressed, "network snapshot refresh failed: {err}");
+        },
+      );
+    }
+    // A failure here leaves the network snapshot current, and the other way
+    // round.
+    if let Err(err) = refresh_sporks_once(&live_state, rpc.as_ref()).await {
+      warn::warn_every(
+        "live_sporks_refresh_failed",
+        std::time::Duration::from_secs(API_REFRESH_WARN_INTERVAL_SECS),
+        |suppressed| {
+          tracing::warn!(suppressed, "spork refresh failed: {err}");
         },
       );
     }
