@@ -29,7 +29,7 @@ struct PoolEntry {
 /// One search string and the pool it names.
 #[derive(Debug)]
 struct Pattern {
-  search: Vec<char>,
+  search: Vec<u16>,
   pool_name: String,
   url: String,
 }
@@ -53,7 +53,7 @@ fn patterns() -> &'static [Pattern] {
     let mut patterns: Vec<Pattern> = Vec::new();
     for entry in entries {
       for search in entry.search_strings {
-        let search: Vec<char> = search.chars().collect();
+        let search: Vec<u16> = search.encode_utf16().collect();
         // Insight keys its table by search string: a repeated string keeps
         // its first position and takes the later pool.
         match patterns.iter_mut().find(|p| p.search == search) {
@@ -75,7 +75,9 @@ fn patterns() -> &'static [Pattern] {
 
 /// Attribute a block to a pool from the input script of its coinbase.
 pub(crate) fn pool_info(coinbase_script: &[u8]) -> PoolInfo {
-  let text: Vec<char> = String::from_utf8_lossy(coinbase_script).chars().collect();
+  let text: Vec<u16> = String::from_utf8_lossy(coinbase_script)
+    .encode_utf16()
+    .collect();
   patterns()
     .iter()
     .find(|pattern| contains(&text, &pattern.search))
@@ -85,16 +87,25 @@ pub(crate) fn pool_info(coinbase_script: &[u8]) -> PoolInfo {
     })
 }
 
-/// Whether `pattern` occurs in `text`, with `.` matching any character
-/// except a line terminator.
-fn contains(text: &[char], pattern: &[char]) -> bool {
+/// Whether `pattern` occurs in `text`, with `.` matching any one unit except
+/// a line terminator.
+///
+/// Both are UTF-16 code units, which is what a JavaScript regular expression
+/// without the Unicode flag walks: a `.` takes one unit, so it never spans a
+/// character outside the basic plane.
+fn contains(text: &[u16], pattern: &[u16]) -> bool {
+  const DOT: u16 = b'.' as u16;
+  const LINE_TERMINATORS: [u16; 4] = [0x000a, 0x000d, 0x2028, 0x2029];
   if pattern.is_empty() {
     return true;
   }
   text.windows(pattern.len()).any(|window| {
-    window.iter().zip(pattern).all(|(have, want)| match want {
-      '.' => !matches!(have, '\n' | '\r' | '\u{2028}' | '\u{2029}'),
-      _ => have == want,
+    window.iter().zip(pattern).all(|(have, want)| {
+      if *want == DOT {
+        !LINE_TERMINATORS.contains(have)
+      } else {
+        have == want
+      }
     })
   })
 }
@@ -125,6 +136,14 @@ mod tests {
     // Block 100.
     assert_eq!(info("0164010f062f503253482f"), "{}");
     assert_eq!(pool_info(&[]), PoolInfo::default());
+  }
+
+  #[test]
+  fn a_dot_takes_one_utf16_unit_not_one_character() {
+    // An emoji is two units; Insight's `.` consumes only the first, so the
+    // rest of "50BTC.com" does not line up.
+    let script = "/50BTC\u{1f600}com/".as_bytes().to_vec();
+    assert_eq!(pool_info(&script), PoolInfo::default());
   }
 
   #[test]

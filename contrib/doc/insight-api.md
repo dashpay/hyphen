@@ -143,6 +143,10 @@ These are differences in what a client can observe on the ported routes.
 - **Blocks off the main chain answer `404`.** Insight serves an orphaned block with `confirmations: -1` and `isMainChain: false`
 - **Special-transaction objects other than `cbTx` are missing**: `proRegTx`, `proUpServTx`, `proUpRegTx`, `proUpRevTx`, `qcTx` and `mnhfTx`. `type`, `extraPayloadSize` and `extraPayload` are present for all of them
 - **`txlock` depends on what the daemon has seen.** A transaction mined before the daemon's ChainLock start, or with the ChainLock overlay off, reports `false` unless its InstantSend lock was seen
+- **Markup in a request value is escaped in the error that quotes it.** Insight's errors are `text/html` and quote what the caller sent as it came, so a crafted link can put markup on the service's origin. Here `&`, `<` and `>` in the quoted value are escaped. No well-formed hash, height or address contains them
+- **A reorganisation during a request answers `503`** with `Chain reorganised during the request, try again`. A block or transaction answer is assembled from several reads of the index; when the block at that height changed between them, the request fails instead of mixing two branches
+- **`known_block` in `getBestChainLock` is about the index**: it says whether Hyphen has indexed the locked block. The node's own value can be `true` a moment earlier
+- **`txlock` follows the lock's block, not only its height.** When the index holds a different block at the locked height, nothing on the indexed branch is reported as locked
 - **Express conveniences are not reproduced**: `ETag` and `304` answers, case-insensitive paths, the optional trailing slash, and the `X-Powered-By` header
 - **No rate limiter and no `Cache-Control`.** Insight's limiter (`429`) and its optional cache headers belong to the deployment; the nginx in `contrib/deploy` limits requests
 - **A negative `pageNum`** is read as page zero

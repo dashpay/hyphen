@@ -275,8 +275,9 @@ async fn not_found(OriginalUri(uri): OriginalUri) -> InsightResult {
   )
 }
 
-/// JavaScript's `parseInt(text)` in base ten: leading whitespace, an optional
-/// sign, then as many digits as there are. `None` is `NaN`.
+/// JavaScript's `parseInt(text)` without a radix: leading whitespace, an
+/// optional sign, an optional `0x` for base sixteen, then as many digits as
+/// there are. `None` is `NaN`.
 pub(crate) fn js_parse_int(text: &str) -> Option<i64> {
   let trimmed = text.trim_start();
   let (negative, rest) = match trimmed.as_bytes().first() {
@@ -284,15 +285,38 @@ pub(crate) fn js_parse_int(text: &str) -> Option<i64> {
     Some(b'+') => (false, &trimmed[1..]),
     _ => (false, trimmed),
   };
+  let (radix, rest) = match rest.get(..2) {
+    Some("0x" | "0X") => (16, &rest[2..]),
+    _ => (10, rest),
+  };
   let digits: &str = rest
-    .find(|c: char| !c.is_ascii_digit())
+    .find(|c: char| !c.is_digit(radix))
     .map_or(rest, |end| &rest[..end]);
   if digits.is_empty() {
     return None;
   }
   // Anything too long for an i64 is far outside every range checked later.
-  let magnitude = digits.parse::<i64>().unwrap_or(i64::MAX);
+  let magnitude = i64::from_str_radix(digits, radix).unwrap_or(i64::MAX);
   Some(if negative { -magnitude } else { magnitude })
+}
+
+/// Escape a request value for an error body.
+///
+/// Insight's errors are `text/html` and quote what the caller sent. Insight
+/// quotes it raw, which lets a crafted link put markup on the service's
+/// origin; here the three characters that can start markup are escaped. No
+/// well-formed identifier contains them, so only such requests differ.
+pub(crate) fn html_text(value: &str) -> String {
+  value
+    .replace('&', "&amp;")
+    .replace('<', "&lt;")
+    .replace('>', "&gt;")
+}
+
+/// The error for a request whose reads straddled a chain reorganisation.
+/// Insight has no such case; the caller is told to try again.
+pub(crate) fn reorganised() -> InsightError {
+  InsightError::unavailable("Chain reorganised during the request, try again")
 }
 
 #[cfg(test)]
@@ -448,5 +472,25 @@ mod tests {
     assert_eq!(js_parse_int(" 7"), Some(7));
     assert_eq!(js_parse_int("abc"), None);
     assert_eq!(js_parse_int(""), None);
+    // Without a radix, a `0x` prefix means base sixteen.
+    assert_eq!(js_parse_int("0x64"), Some(100));
+    assert_eq!(js_parse_int("-0X10"), Some(-16));
+    assert_eq!(js_parse_int("0x"), None);
+    assert_eq!(js_parse_int("0xg"), None);
+    assert_eq!(js_parse_int("012"), Some(12));
+  }
+
+  #[tokio::test]
+  async fn markup_in_a_request_value_is_escaped_in_the_error() {
+    let answer = get(
+      crate::tests::app_state(),
+      "/tx/%3Cimg%20src=x%20onerror=alert(1)%3E",
+    )
+    .await;
+    assert_eq!(answer.status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+      answer.body,
+      "parameter 1 must be of length 64 (not 28, for '&lt;img src=x onerror=alert(1)&gt;'). Code:-8"
+    );
   }
 }

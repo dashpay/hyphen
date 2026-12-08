@@ -14,7 +14,7 @@ use serde::Serialize;
 
 use super::num::{node_double, JsNum};
 use super::pools::{self, PoolInfo};
-use super::{db_err, js_parse_int, InsightError, InsightResult, Reply};
+use super::{db_err, html_text, js_parse_int, reorganised, InsightError, InsightResult, Reply};
 use crate::rest::AppState;
 use crate::utils::{self, HashEndian};
 
@@ -175,6 +175,11 @@ async fn by_height(
   state: &AppState,
   height: u32,
 ) -> Result<Option<HyDbQrBlockDetail>, InsightError> {
+  // The index stores heights as signed 32-bit integers; a larger height
+  // names no block, which is for the caller to report in its own way.
+  if i32::try_from(height).is_err() {
+    return Ok(None);
+  }
   state
     .hydb()?
     .blocks()
@@ -287,6 +292,19 @@ pub(crate) async fn show(State(state): State<AppState>, Path(arg): Path<String>)
     .hash_for_height(HyDbHeight::new(height.saturating_add(1)))
     .await
     .map_err(|e| db_err(e, "insight next block"))?;
+
+  // The reads above are separate queries. If a reorganisation replaced this
+  // block between them, the parts would come from two branches.
+  let still_canonical = state
+    .hydb()?
+    .blocks()
+    .hash_for_height(row.height)
+    .await
+    .map_err(|e| db_err(e, "insight block branch"))?
+    .is_some_and(|hash| hash == row.hash);
+  if !still_canonical {
+    return Err(reorganised());
+  }
 
   Reply::ok(&BlockBody {
     hash: display(&row.hash),
@@ -407,6 +425,14 @@ async fn headers_from(state: &AppState, identifier: &str, count: i64) -> Insight
       rows.push(row);
     }
   }
+  // Rows read one by one must still form one chain: a reorganisation during
+  // the pass would otherwise join two branches in one answer.
+  let one_branch = rows.windows(2).all(|pair| {
+    pair[1].height.get() != pair[0].height.get() + 1 || pair[1].prev_hash == pair[0].hash
+  });
+  if !one_branch {
+    return Err(reorganised());
+  }
 
   let headers = rows
     .iter()
@@ -455,15 +481,19 @@ async fn header_start(
     return Err(InsightError::coded(
       RPC_INVALID_PARAMETER,
       format!(
-        "hash must be of length 64 (not {}, for '{identifier}')",
-        identifier.len()
+        "hash must be of length 64 (not {}, for '{}')",
+        identifier.len(),
+        html_text(identifier)
       ),
     ));
   }
   let hash = parse_hash(identifier).ok_or_else(|| {
     InsightError::coded(
       RPC_INVALID_PARAMETER,
-      format!("hash must be hexadecimal string (not '{identifier}')"),
+      format!(
+        "hash must be hexadecimal string (not '{}')",
+        html_text(identifier)
+      ),
     )
   })?;
   by_hash(state, hash)
@@ -641,6 +671,22 @@ pub(crate) mod tests {
       assert_eq!(answer.content_type, "text/html; charset=utf-8", "{path}");
       assert_eq!(answer.body, "Not found", "{path}");
     }
+  }
+
+  #[tokio::test]
+  async fn a_height_the_index_cannot_hold_names_no_block() {
+    // 2^31 fits the argument but not the index's signed height.
+    let answer = get(early_chain(), "/block/2147483648").await;
+    assert_eq!(answer.status, StatusCode::NOT_FOUND);
+    assert_eq!(answer.body, "Not found");
+    for path in ["/block-index/2147483648", "/block-headers/2147483648"] {
+      let answer = get(early_chain(), path).await;
+      assert_eq!(answer.status, StatusCode::BAD_REQUEST, "{path}");
+      assert_eq!(answer.body, "Block height out of range. Code:-8", "{path}");
+    }
+    // `parseInt` without a radix reads a `0x` prefix as base sixteen.
+    let answer = get(early_chain(), "/block-index/0x64").await;
+    assert_eq!(answer.body, format!(r#"{{"blockHash":"{BLOCK_100}"}}"#));
   }
 
   #[tokio::test]

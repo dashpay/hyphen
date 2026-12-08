@@ -30,14 +30,14 @@ struct InfoEnvelope {
 /// appear in its JSON.
 #[derive(Debug, Serialize)]
 struct Info {
-  version: Value,
+  version: NodeValue,
   insightversion: &'static str,
-  protocolversion: Value,
+  protocolversion: NodeValue,
   blocks: u32,
-  timeoffset: Value,
-  connections: Value,
+  timeoffset: NodeValue,
+  connections: NodeValue,
   difficulty: JsNum,
-  relayfee: Value,
+  relayfee: NodeValue,
   errors: Value,
   network: &'static str,
 }
@@ -185,12 +185,22 @@ async fn info(state: &AppState) -> InsightResult {
   })
 }
 
-/// Re-print a JSON number the way JavaScript would after parsing it.
-fn js_value(value: &Value) -> Value {
-  match value.as_f64() {
-    Some(number) => serde_json::to_value(JsNum(number)).unwrap_or(Value::Null),
-    None => value.clone(),
+/// A value copied from the node's JSON. A number is printed the way
+/// JavaScript would print it after parsing; anything else is passed on.
+#[derive(Debug)]
+struct NodeValue(Value);
+
+impl Serialize for NodeValue {
+  fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+    match self.0.as_f64() {
+      Some(number) => JsNum(number).serialize(serializer),
+      None => self.0.serialize(serializer),
+    }
   }
+}
+
+fn js_value(value: &Value) -> NodeValue {
+  NodeValue(value.clone())
 }
 
 /// Insight names the network after its address format: `livenet` for
@@ -404,6 +414,21 @@ mod tests {
     assert_eq!(answer.status, StatusCode::BAD_REQUEST);
     assert_eq!(answer.content_type, "text/html; charset=utf-8");
     assert_eq!(answer.body, "Unable to find any ChainLock. Code:-32603");
+  }
+
+  #[tokio::test]
+  async fn a_small_relay_fee_keeps_its_javascript_spelling() {
+    let state = state();
+    state.live_state.set_network(NetworkSnapshot {
+      payload: json!({ "networkInfo": { "version": 220000, "relayfee": 0.00000546 } }),
+      updated_at: 0,
+    });
+    let answer = get(state, "/status").await;
+    assert!(
+      answer.body.contains(r#""relayfee":0.00000546,"#),
+      "{}",
+      answer.body
+    );
   }
 
   #[tokio::test]

@@ -10,6 +10,7 @@ use std::collections::HashMap;
 
 use axum::extract::{Path, RawQuery, State};
 use dash_types::codec::BaseCodec;
+use dash_types::Hashable;
 use hyphen_db::query::{HyDbQrTxDetail, HyDbQrTxIn, HyDbQrTxOut, HYDB_TX_IO_CAP};
 use hyphen_db::{HyDbHash, HyDbHeight, HyDbTxType};
 use serde::Serialize;
@@ -17,7 +18,10 @@ use serde_json::Value;
 
 use super::asm;
 use super::num::{coins_fixed8, JsNum};
-use super::{block, db_err, js_parse_int, query_param, InsightError, InsightResult, Reply};
+use super::{
+  block, db_err, html_text, js_parse_int, query_param, reorganised, InsightError, InsightResult,
+  Reply,
+};
 use crate::rest::AppState;
 use crate::utils::{self, HashEndian};
 
@@ -179,11 +183,7 @@ impl<'a> Context<'a> {
       .map_err(|e| db_err(e, "insight tip"))?
       .map(|tip| tip.height.get())
       .ok_or_else(|| InsightError::unavailable("Server not yet ready"))?;
-    let chainlock_height = state
-      .live_state
-      .chainlock()
-      .and_then(|snapshot| snapshot.block_height)
-      .map(i64::from);
+    let chainlock_height = locked_height(state).await?;
     Ok(Self {
       state,
       tip,
@@ -218,10 +218,15 @@ impl<'a> Context<'a> {
       .ok_or_else(|| InsightError::unavailable("Block of transaction is not indexed"))
   }
 
-  /// The serialized transaction at `block_pos` of the block at `height`,
-  /// read from the stored raw block.
+  /// The serialized transaction `txid`, read from the stored raw block at
+  /// the height and position its index row gives.
+  ///
+  /// The row and the block are separate reads. If a reorganisation put
+  /// another block at that height in between, the transaction found there is
+  /// a different one, and the request fails rather than answer with it.
   async fn raw_tx(
     &mut self,
+    txid: &HyDbHash,
     height: u32,
     block_pos: i32,
   ) -> Result<&dash_primitives::Transaction, InsightError> {
@@ -247,12 +252,15 @@ impl<'a> Context<'a> {
       .decoded
       .as_ref()
       .and_then(|decoded| decoded.transactions().get(block_pos.max(0) as usize))
-      .ok_or_else(|| InsightError::unavailable("Transaction is not in its block"))
+      .filter(|tx| tx.hash().as_bytes() == txid.as_bytes())
+      .ok_or_else(reorganised)
   }
 
-  async fn special(&mut self, height: u32, block_pos: i32) -> Result<Special, InsightError> {
+  async fn special(&mut self, detail: &HyDbQrTxDetail) -> Result<Special, InsightError> {
     let (p2pkh, p2sh) = (self.state.p2pkh_version, self.state.p2sh_version);
-    let tx = self.raw_tx(height, block_pos).await?;
+    let tx = self
+      .raw_tx(&detail.txid, detail.block_height.get(), detail.block_pos)
+      .await?;
     let kind = ((tx.raw_version() >> 16) & 0xffff) as u16;
     let cb_tx = match tx.decode_payload() {
       Some(Ok(payload @ dash_primitives::SpecialPayload::CoinbaseCommitment(_))) => {
@@ -295,7 +303,7 @@ impl<'a> Context<'a> {
     // sixteen bits.
     let version = i32::from(detail.version as i16);
     let special = if version == SPECIAL_TX_VERSION && detail.tx_type != HyDbTxType::Normal {
-      Some(self.special(height, detail.block_pos).await?)
+      Some(self.special(detail).await?)
     } else {
       None
     };
@@ -369,6 +377,34 @@ impl<'a> Context<'a> {
       cb_tx,
     })
   }
+}
+
+/// The height up to which the indexed chain is covered by the best ChainLock
+/// the daemon knows, if any.
+///
+/// The lock names a block by hash. It covers the indexed chain only when the
+/// index holds that block at that height, or has not reached that height
+/// yet. An index that holds a different block there is on a branch the lock
+/// does not cover, and nothing on it is reported as locked.
+async fn locked_height(state: &AppState) -> Result<Option<i64>, InsightError> {
+  let Some(snapshot) = state.live_state.chainlock() else {
+    return Ok(None);
+  };
+  let Some(height) = snapshot.block_height.and_then(|h| u32::try_from(h).ok()) else {
+    return Ok(None);
+  };
+  // The snapshot keeps the hash in display order, as the node printed it.
+  let locked = utils::ser_endian(&snapshot.block_hash, HashEndian::View);
+  let indexed = state
+    .hydb()?
+    .blocks()
+    .hash_for_height(HyDbHeight::new(height))
+    .await
+    .map_err(|e| db_err(e, "insight chainlock block"))?;
+  Ok(match indexed {
+    Some(hash) if hash.as_bytes().as_slice() != locked.as_slice() => None,
+    _ => Some(i64::from(height)),
+  })
 }
 
 fn spend_input(input: &HyDbQrTxIn) -> Vin {
@@ -457,15 +493,19 @@ fn parse_txid(txid: &str) -> Result<HyDbHash, InsightError> {
     return Err(InsightError::coded(
       RPC_INVALID_PARAMETER,
       format!(
-        "parameter 1 must be of length 64 (not {}, for '{txid}')",
-        txid.len()
+        "parameter 1 must be of length 64 (not {}, for '{}')",
+        txid.len(),
+        html_text(txid)
       ),
     ));
   }
   block::parse_hash(txid).ok_or_else(|| {
     InsightError::coded(
       RPC_INVALID_PARAMETER,
-      format!("parameter 1 must be hexadecimal string (not '{txid}')"),
+      format!(
+        "parameter 1 must be hexadecimal string (not '{}')",
+        html_text(txid)
+      ),
     )
   })
 }
@@ -547,7 +587,7 @@ pub(crate) async fn show_raw(
     .ok_or(InsightError::NotFound)?;
   let mut context = Context::new(&state).await?;
   let tx = context
-    .raw_tx(detail.block_height.get(), detail.block_pos)
+    .raw_tx(&detail.txid, detail.block_height.get(), detail.block_pos)
     .await?;
   let mut rawtx = Vec::with_capacity(dash_types::codec::encoded_size(tx));
   tx.encode(&mut rawtx);
@@ -623,15 +663,19 @@ async fn list_block(
     return Err(InsightError::coded(
       RPC_INVALID_PARAMETER,
       format!(
-        "blockhash must be of length 64 (not {}, for '{arg}')",
-        arg.len()
+        "blockhash must be of length 64 (not {}, for '{}')",
+        arg.len(),
+        html_text(arg)
       ),
     ));
   }
   if block::parse_hash(arg).is_none() {
     return Err(InsightError::coded(
       RPC_INVALID_PARAMETER,
-      format!("blockhash must be hexadecimal string (not '{arg}')"),
+      format!(
+        "blockhash must be hexadecimal string (not '{}')",
+        html_text(arg)
+      ),
     ));
   }
   block::resolve(state, arg).await
@@ -873,6 +917,61 @@ mod tests {
     assert_eq!(
       answer.body,
       r#"{"rawtx":"0100000001e7d2227cd35dfaabde4dceeefb431470b5580891b6c99ecd95ef36e205ab30a9000000006b483045022100e747d1feba1bdc0b18e0bc42194e356f0f75a85973624e8ce6feb2972a28edc2022048168352ccefec87d738dba310275660d2560e82af3ebb2e04a276100bc3f8a4012103b957d8562353a8f49d97b8af11e6b386dfc65b01a74c9d2409810d3e4e3e461fffffffff022a303402000000001976a914f40fbe0a4f0aef63fca0d2bb7cc26114a6cfae0388ac07fcbe03000000001976a914729fa4984edcd6d03bfd6e9dd2c5e6593509b62988ac00000000"}"#
+    );
+  }
+
+  #[tokio::test]
+  async fn a_lock_on_another_block_at_that_height_locks_nothing_here() {
+    let state = state();
+    // The best ChainLock names a different block at this block's height:
+    // the index is on a branch the lock does not cover.
+    state.live_state.set_chainlock(ChainLockSnapshot {
+      block_hash: vec![0x22; 32],
+      block_height: Some(BLOCK_HEIGHT as i32),
+      core_height: Some(BLOCK_HEIGHT as i32),
+      raw_chainlock: Vec::new(),
+      seen_at: 0,
+    });
+    let txid = "72013367b5637fb3b3095e8eaeb879a95747e86ad26a873db941391bd011cc25";
+    let answer = get(state, &format!("/tx/{txid}")).await;
+    let served: Value = serde_json::from_str(&answer.body).expect("json");
+    assert_eq!(served["txlock"], false);
+
+    // The same height with the indexed block's own hash does lock it.
+    let state = self::state();
+    state.live_state.set_chainlock(ChainLockSnapshot {
+      block_hash: hex::decode(BLOCK_HASH).expect("hash hex"),
+      block_height: Some(BLOCK_HEIGHT as i32),
+      core_height: Some(BLOCK_HEIGHT as i32),
+      raw_chainlock: Vec::new(),
+      seen_at: 0,
+    });
+    let answer = get(state, &format!("/tx/{txid}")).await;
+    let served: Value = serde_json::from_str(&answer.body).expect("json");
+    assert_eq!(served["txlock"], true);
+  }
+
+  #[tokio::test]
+  async fn a_block_that_changed_under_the_request_is_not_served_from() {
+    // The index row places the transaction one position off, as it would
+    // after another block took this height between the two reads.
+    let page = json(PAGE_0);
+    let tx = &page["txs"][1];
+    let mut state = crate::tests::app_state();
+    state.hydb = MemDb::new()
+      .with_block(block_detail())
+      .with_raw_block(
+        ser_hash(BLOCK_HASH),
+        hex::decode(RAW_BLOCK.trim()).expect("raw block hex"),
+      )
+      .with_tx(tx_row(tx, 2))
+      .with_tip(TIP_HEIGHT, [0x11; 32])
+      .into_hydb();
+    let answer = get(state, &format!("/rawtx/{}", text(&tx["txid"]))).await;
+    assert_eq!(answer.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+      answer.body,
+      "Chain reorganised during the request, try again"
     );
   }
 

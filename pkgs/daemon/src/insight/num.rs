@@ -57,6 +57,7 @@ pub(crate) fn js_number(value: f64) -> String {
     .unwrap_or((scientific.as_str(), "0"));
   let exponent: i32 = exponent.parse().unwrap_or(0);
   let digits: String = mantissa.chars().filter(char::is_ascii_digit).collect();
+  let digits = even_on_tie(value.abs(), digits, exponent);
   let count = digits.len() as i32;
   // The value is `0.<digits> * 10^point`.
   let point = exponent + 1;
@@ -89,6 +90,59 @@ pub(crate) fn js_number(value: f64) -> String {
     out.push_str(&(point - 1).abs().to_string());
   }
   out
+}
+
+/// Apply ECMAScript's rule for a tie between two shortest digit strings.
+///
+/// When a double lies exactly halfway between the two shortest decimals that
+/// read back as it, ECMAScript takes the one whose last digit is even; the
+/// standard library's formatter takes the upper one. `756261174299422.25`
+/// is such a double: JavaScript prints `...422.2`, `{:e}` gives `...422.3`.
+///
+/// `digits` and `exponent` are the standard library's choice for `magnitude`.
+fn even_on_tie(magnitude: f64, digits: String, exponent: i32) -> String {
+  // A double with at most fifteen significant digits has one shortest form.
+  const UNIQUE_UP_TO: usize = 15;
+  if digits.len() <= UNIQUE_UP_TO {
+    return digits;
+  }
+  // The exact decimal expansion; no double has more than 767 digits.
+  let exact = format!("{magnitude:.800e}");
+  let Some((mantissa, exact_exponent)) = exact.split_once('e') else {
+    return digits;
+  };
+  if exact_exponent.parse::<i32>().ok() != Some(exponent) {
+    return digits;
+  }
+  let exact_digits: String = mantissa.chars().filter(char::is_ascii_digit).collect();
+  let exact_digits = exact_digits.trim_end_matches('0');
+  // Halfway means exactly one more digit than the candidates, and it is 5.
+  if exact_digits.len() != digits.len() + 1 || !exact_digits.ends_with('5') {
+    return digits;
+  }
+  let lower = &exact_digits[..digits.len()];
+  let Some(last) = lower.bytes().last() else {
+    return digits;
+  };
+  let candidate = if (last - b'0').is_multiple_of(2) {
+    lower.to_owned()
+  } else if last == b'9' {
+    // The upper neighbour would end in a zero and be shorter still.
+    return digits;
+  } else {
+    let mut upper = lower.to_owned();
+    upper.pop();
+    upper.push(char::from(last + 1));
+    upper
+  };
+  // Only a string that reads back as the same double may be printed.
+  let (first, rest) = candidate.split_at(1);
+  let reads_back = format!("{first}.{rest}e{exponent}").parse::<f64>() == Ok(magnitude);
+  if reads_back {
+    candidate
+  } else {
+    digits
+  }
 }
 
 /// A double as it arrives in Insight after a trip through the node's JSON.
@@ -160,6 +214,18 @@ mod tests {
     assert_eq!(serde_json::to_string(&JsNum::coins(1))?, "1e-8");
     assert_eq!(serde_json::to_string(&JsNum::coins(0))?, "0");
     Ok(())
+  }
+
+  #[test]
+  fn a_tie_between_shortest_forms_goes_to_the_even_digit() {
+    // Both `...422.2` and `...422.3` read back as this double, and it lies
+    // exactly between them. JavaScript prints the even one.
+    assert_eq!(js_number(756_261_174_299_422.25), "756261174299422.2");
+    assert_eq!(js_number(756_261_174_299_422.75), "756261174299422.8");
+    assert_eq!(js_number(-756_261_174_299_422.25), "-756261174299422.2");
+    // Not ties: the nearer candidate wins as before.
+    assert_eq!(js_number(756_261_174_299_422.125), "756261174299422.1");
+    assert_eq!(js_number(756_261_174_299_422.5), "756261174299422.5");
   }
 
   #[test]
