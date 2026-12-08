@@ -592,6 +592,11 @@ pub fn router(
 ) -> Router {
   use axum::routing::get;
 
+  // The Insight compatibility layer brings its own CORS and error contract,
+  // so it is nested beside the `/api/v1` routes rather than under their
+  // layers. Request metrics cover both.
+  let insight = crate::insight::router(state.clone()).layer(CompressionLayer::new());
+
   Router::new()
     .route("/api/v1/blocks", get(block_rest::list_blocks))
     .route("/api/v1/block/{hashOrHeight}", get(block_rest::get_block))
@@ -640,6 +645,7 @@ pub fn router(
     .layer(CompressionLayer::new())
     .layer(cors_layer(cors_origin))
     .with_state(state)
+    .nest(crate::insight::ROUTE_PREFIX, insight)
     .layer(middleware::from_fn_with_state(
       server_metrics,
       metrics_middleware,

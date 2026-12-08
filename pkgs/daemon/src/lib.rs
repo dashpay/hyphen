@@ -40,6 +40,8 @@ mod ingest;
 #[cfg(feature = "daemon")]
 pub mod init;
 #[cfg(feature = "daemon")]
+mod insight;
+#[cfg(feature = "daemon")]
 mod ipc;
 #[cfg(feature = "daemon")]
 mod lifecycle;

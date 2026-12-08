@@ -23,6 +23,7 @@ mod error;
 mod index;
 mod ingest;
 mod init;
+mod insight;
 mod ipc;
 mod lifecycle;
 mod live;

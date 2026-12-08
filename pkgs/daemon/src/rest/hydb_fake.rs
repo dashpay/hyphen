@@ -115,11 +115,29 @@ impl HyDbBlockIdx for MemDb {
 
   async fn txs(
     &self,
-    _height: HyDbHeight,
+    height: HyDbHeight,
     _limit: u32,
     _after: Option<HyDbCursor>,
   ) -> HyDbResult<HyDbPage<HyDbQrBlockTxRef>> {
-    Ok(HyDbPage::last(Vec::new()))
+    // Every seeded transaction of the block in one page, in block order.
+    let mut refs: Vec<HyDbQrBlockTxRef> = self
+      .txs
+      .values()
+      .filter(|tx| tx.block_height == height)
+      .map(|tx| HyDbQrBlockTxRef {
+        txid: tx.txid,
+        block_pos: tx.block_pos,
+        version: tx.version,
+        tx_type: tx.tx_type,
+        lock_time: tx.lock_time,
+        size: tx.size,
+        value_out: tx.value_out,
+        input_count: tx.inputs.len() as i32,
+        output_count: tx.outputs.len() as i32,
+      })
+      .collect();
+    refs.sort_by_key(|tx| tx.block_pos);
+    Ok(HyDbPage::last(refs))
   }
 
   async fn raw_bytes(&self, hash: HyDbHash) -> HyDbResult<Option<Vec<u8>>> {
