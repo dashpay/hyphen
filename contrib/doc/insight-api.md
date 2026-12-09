@@ -12,6 +12,7 @@
   - [Governance](#governance)
   - [Other Routes](#other-routes)
   - [Signed Messages](#signed-messages)
+  - [Sending a Transaction](#sending-a-transaction)
   - [WebSocket Events](#websocket-events)
 - [Known Differences](#known-differences)
 - [How It Is Checked](#how-it-is-checked)
@@ -106,7 +107,7 @@ The index has no read by time, so the window is found on height. A block is late
 | `GET /rawtx/:txid` | ported | Cut from the stored raw block; for a transaction in the mempool view, the bytes the node sent |
 | `GET /txs?block=&pageNum=` | ported | As `/tx`, ten per page |
 | `GET /txs?address=&pageNum=` | ported | The address's transactions, mempool first, then mined newest first, ten per page; see [Addresses](#addresses). `block` wins when both are given. Insight does not check the address on this route, so every address the node would not take is `Invalid address. Code:-5` |
-| `POST /tx/send`, `POST /tx/sendix` | not ported | Needs a way to hand a transaction to the node; see [Remaining Work](#remaining-work) |
+| `POST /tx/send`, `POST /tx/sendix` | served by the deployment, not by hyphend | Insight hands the transaction to the node. hyphend never writes to the node, so `POST` on these paths answers Insight's `404` body here. The reverse proxy in `contrib/deploy` sends the two requests to a small container that hands the transaction to the network through DAPI (`broadcastTransaction`) and answers in Insight's shape (`contrib/deploy/broadcast/broadcast.js`); a deployment with another proxy needs the same rule. See [Sending a Transaction](#sending-a-transaction) |
 
 Fields of a transaction and where they come from:
 
@@ -209,6 +210,26 @@ Insight hands the three values to its key library (`Message.verify` of dashcore-
 - A signature of 65 bytes may be followed by more; they are ignored. A high `s` is accepted
 - The key is not recovered with a library call that refuses numbers out of range. Insight's library reduces `r` and `s` where it uses them, so a signature of such numbers still ends in `false` or in one of the last two refusals; the same arithmetic is done here, on the primitives library's point and scalar operations
 
+### Sending a Transaction
+
+`POST /tx/send` takes a signed transaction as hex in `rawtx`, in a form or a JSON body, and Insight passes it to the node's `sendrawtransaction`. `/tx/sendix` once asked for InstantSend; the node now locks what it can by itself, so the two are one call.
+
+Nothing in hyphend writes to the node, and the container that takes these requests in `contrib/deploy` has no node either. It hands the transaction to DAPI, the API that evonodes serve to the public, whose `broadcastTransaction` ends in the same `sendrawtransaction` on an evonode's Core. That needs no credential and no node of the deployment's own.
+
+What the caller sees is Insight's:
+
+| Case | Answer |
+| --- | --- |
+| The transaction was taken | `200 {"txid":"<id>"}` as `application/json` |
+| The body has no `rawtx` | `400 Missing parameter (expected 'rawtx' a string). Code:1` |
+| `rawtx` is not hex, or not a transaction | `400 TX decode failed. Make sure the tx has at least one input.. Code:-22` |
+| The node refuses it | `400 <the node's reason>. Code:<the node's code>`, for example `Transaction already in block chain. Code:-27` or `bad-txns-inputs-missingorspent. Code:-25` |
+| No DAPI address could be asked | `503` with a sentence, as Insight answers an error without a code |
+
+DAPI does not pass the node's error on as it is. It puts its own words in front of the message (`Transaction already in chain: `, `Transaction is rejected: `, `invalid transaction: `) and replaces the code with a gRPC status, and the two DAPI servers in use sort the codes differently. The container takes the prefix off and restores the code from the message: `-27` for a transaction already in the chain, `-25` for the two reasons the node files under its general transaction error (missing or spent inputs, a fee above the node's maximum), `-26` for every other refusal, and `-22` with the node's sentence when DAPI could not read the transaction.
+
+The container tries up to three addresses for one transaction, starting anywhere in its list. That is safe: an address that took the transaction and then failed leaves it in the mempool, where the next address finds it and answers with its id. A verdict on the transaction is final and no other address is asked. The id an address answers with must be the id of the bytes that were sent.
+
 ### WebSocket Events
 
 Insight's host also serves socket.io. Clients join the room `inv` and receive `tx` (`{txid, valueOut, vout: [{address: satoshis}], isRBF, txlock}`), `txlock` (the same for a locked transaction) and `block` (a block hash), and can subscribe to transactions of single addresses. None of this is ported. Hyphen has the same facts on `/api/v1/stream` as server-sent events; a socket.io endpoint that speaks Insight's protocol would be a separate piece of work.
@@ -238,6 +259,7 @@ These are differences in what a client can observe on the ported routes.
 - **Only proposals have their votes kept.** Triggers exist in the days before a superblock; they are listed and shown, but `/gobject/votes/current` for a trigger answers with an empty `result`
 - **An object whose data is not JSON is left out of `/gobject/list`.** Insight fails the whole request on such an object
 - **`/currency` shares one fetch.** The container in `contrib/deploy` lets requests that arrive during a fetch wait for it, gives the fetch ten seconds, and keeps the last rates when the source answers something unreadable. Insight starts a fetch per request while it has no rates, sets no limit, and does not survive an unreadable answer
+- **A sent transaction goes to an evonode's Core, not to the Core beside the index.** The container in `contrib/deploy` reaches it through DAPI, so the node that judges the transaction is another one, of another version perhaps, and its wording is what the caller gets. Three things differ from Insight in practice. Insight tells the node to refuse a fee rate above 0.00015 per kB; DAPI passes no limit, so the node's own default applies and a transaction with a very high fee is taken. A refusal the node files under its general error with a reason other than the two named under [Sending a Transaction](#sending-a-transaction) arrives as `-26`, not `-25`. And a transaction can be visible on the network a moment before the index beside hyphend has it
 - **Express conveniences are not reproduced**: `ETag` and `304` answers, case-insensitive paths, the optional trailing slash, and the `X-Powered-By` header
 - **No rate limiter and no `Cache-Control`.** Insight's limiter (`429`) and its optional cache headers belong to the deployment; the nginx in `contrib/deploy` limits requests
 - **A negative `pageNum`** is read as page zero on `/txs?block=`. On `/txs?address=` it does what it does in Insight
@@ -271,6 +293,7 @@ The tests in `pkgs/daemon/src/insight` hold answers recorded from the live servi
 - `/messages/verify` starts from nine recorded answers: the key library's own test vector, the same against another address and with a callback, a request without the values, an uncompressed key posted as a form, a compressed key with a message outside ASCII posted as JSON, an address with a bad checksum, and three signatures the library refuses or wraps round. A step-by-step model of the library, written in Python from its sources, gives the recorded answers. `fixtures/message-verify-model.json` holds 32 cases with the model's answers, seven of them recorded, among them numbers no signer produces, and one test expects them all
 - `/sporks` is the recorded answer, plain and wrapped in a callback
 - A transaction was recorded on `/tx` and `/rawtx` while it waited in the mempool. The tests rebuild the mempool view's row from the two answers and expect both back byte for byte, with the recorded moment in place of `time`
+- Sending was recorded on both sides at once. Four requests that change nothing were sent to `insight.dash.org` and, through DAPI, to a mainnet evonode in the same minute: no `rawtx`, bytes that are no transaction, a mined transaction with an unspent output, and a mined transaction whose outputs are all spent. The container's tests (`contrib/deploy/broadcast/broadcast.test.js`, run with `node --test`) give it the evonode's recorded answers and expect Insight's recorded bodies. The container was then run against each seed address of mainnet and testnet with a mined transaction. A transaction that is taken was not sent to a live network: that answer, the newer DAPI server's wording and the passing over of a failed address are tested against stand-ins
 
 What the tests cannot show is that the index rows Hyphen builds from a real chain are the rows the tests assume. That needs a synced instance next to an Insight host and a comparison of the two over a list of paths.
 
@@ -280,9 +303,9 @@ In the order a drop-in replacement needs it:
 
 1. **Compare against a synced instance**, and keep the comparison as a script that can be rerun before a release
 2. **Address reads by offset.** The address routes walk the index's cursors to reach an offset and read every history row to merge several addresses. A read of `address_txs` by offset, a count of distinct transactions over several addresses, and a merged read would remove the row limits under [Known Differences](#known-differences) and most of the cost
-3. **Sending transactions.** `POST /tx/send` and `/tx/sendix` need `sendrawtransaction` on the node, with the node's error codes passed back. REST handlers have no route to the node today, by design, so this needs a decision on where a write path lives
+3. **A transaction sent for real through the container**, on testnet, to see the answer of a transaction that is taken on a live network
 4. **The remaining special-transaction objects**, each checked against a recorded answer of its type
-5. **Of governance** `/gobject/check`, `/gobject/deserialize` and, with the write path of point 3, `/gobject/submit`
+5. **Of governance** `/gobject/check`, `/gobject/deserialize` and `/gobject/submit`. The last is a write to the node for which DAPI has no call
 6. **The socket.io events**, if any client still depends on them
 7. **A read of blocks by time.** `/blocks` finds its window on height and reads two days of block rows for one day. A read on `idx_blocks_time` in `hyphen-db`, ordered as the node orders its timestamp index, would do it in one query and remove the row limit and the assumption about block times under [Known Differences](#known-differences). The coinbase script on the block row would save the two reads per block for `poolInfo`
 8. **`spentHeight` in one read.** `hyphen-db` knows the spend height of an output; carrying it on the output row would save a lookup per spent output
