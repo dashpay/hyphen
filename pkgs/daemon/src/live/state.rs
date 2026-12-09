@@ -450,6 +450,10 @@ pub struct ChainLockSnapshot {
   pub block_hash: Vec<u8>,
   pub block_height: Option<i32>,
   pub core_height: Option<i32>,
+  /// The lock's BLS signature, which every version of the node reports.
+  pub signature: Vec<u8>,
+  /// The whole ChainLock message as the node gave it; empty for a node
+  /// before 22.1, which does not give it.
   pub raw_chainlock: Vec<u8>,
   pub seen_at: i64,
 }
@@ -849,6 +853,7 @@ mod tests {
       block_hash: vec![1, 2, 3],
       block_height: Some(42),
       core_height: Some(42),
+      signature: vec![7],
       raw_chainlock: vec![9],
       seen_at: 1000,
     });
@@ -858,6 +863,7 @@ mod tests {
       block_hash: vec![4],
       block_height: Some(43),
       core_height: Some(43),
+      signature: vec![6],
       raw_chainlock: vec![8],
       seen_at: 1001,
     });

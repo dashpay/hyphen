@@ -173,12 +173,12 @@ pub(super) async fn answer(state: &AppState, message: &Value) -> Option<String> 
     },
     "getInfo" => info(state).await,
     "syncPercentage" => match status::progress(state).await {
-      Ok((_, percentage)) if percentage > 0.0 => result(JsNum(percentage)),
+      Ok(progress) if progress.percentage > 0.0 => result(JsNum(progress.percentage)),
       Ok(_) => nothing(),
       Err(error) => node_error(&error),
     },
     "isSynced" => match status::progress(state).await {
-      Ok((_, percentage)) if percentage >= 100.0 => result(true),
+      Ok(progress) if progress.synced => result(true),
       Ok(_) => nothing(),
       Err(error) => node_error(&error),
     },

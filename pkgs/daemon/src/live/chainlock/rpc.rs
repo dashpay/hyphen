@@ -33,29 +33,54 @@ pub async fn refresh_once(
     return Ok(());
   }
 
-  let snapshot = ChainLockSnapshot {
-    block_hash: hex::decode(&chainlock.blockhash).map_err(|e| DaemonError::RestSource {
-      message: format!("decode chainlock block hash {}: {e}", chainlock.blockhash),
+  let decode = |what: &str, text: &str| {
+    hex::decode(text).map_err(|e| DaemonError::RestSource {
+      message: format!("decode chainlock {what} for {}: {e}", chainlock.blockhash),
       kind: RestErrorKind::Other,
-    })?,
-    block_height: Some(chainlock.height as i32),
-    core_height: Some(chainlock.height as i32),
-    raw_chainlock: hex::decode(&chainlock.hex).map_err(|e| DaemonError::RestSource {
-      message: format!("decode chainlock hex for {}: {e}", chainlock.blockhash),
-      kind: RestErrorKind::Other,
-    })?,
-    seen_at: now_epoch_secs(),
+    })
+  };
+  let block_hash = decode("block hash", &chainlock.blockhash)?;
+  let signature = decode("signature", &chainlock.signature)?;
+  // A node before 22.1 does not hand out the message. The snapshot then
+  // holds none, so that a reader can tell what the node said.
+  let raw_chainlock = match &chainlock.hex {
+    Some(message) => decode("hex", message)?,
+    None => Vec::new(),
+  };
+  // The stream carries the message either way: it is the three parts the
+  // node did give, in the order the network sends them.
+  let message_hex = match chainlock.hex {
+    Some(message) => message,
+    None => hex::encode(chainlock_message(chainlock.height, &block_hash, &signature)),
   };
 
-  live_state.set_chainlock(snapshot);
+  live_state.set_chainlock(ChainLockSnapshot {
+    block_hash,
+    block_height: Some(chainlock.height as i32),
+    core_height: Some(chainlock.height as i32),
+    signature,
+    raw_chainlock,
+    seen_at: now_epoch_secs(),
+  });
   if let Some(stream_hub) = stream_hub {
     stream_hub.publish(LiveEvent::chainlock(
       chainlock.blockhash,
       Some(chainlock.height as i32),
-      chainlock.hex,
+      message_hex,
     ));
   }
   Ok(())
+}
+
+/// A ChainLock message as it travels the network: the height, the block
+/// hash as blocks store it, and the signature. `block_hash` is given in
+/// display order, as the node prints it.
+fn chainlock_message(height: u32, block_hash: &[u8], signature: &[u8]) -> Vec<u8> {
+  let mut message = Vec::with_capacity(4 + block_hash.len() + signature.len());
+  message.extend_from_slice(&height.to_le_bytes());
+  message.extend(block_hash.iter().rev());
+  message.extend_from_slice(signature);
+  message
 }
 
 /// Periodically refresh ChainLock state until shutdown.

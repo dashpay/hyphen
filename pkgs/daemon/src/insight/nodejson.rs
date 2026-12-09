@@ -130,6 +130,19 @@ impl NodeJson {
     matches!(self, Self::Number(_))
   }
 
+  /// The library's name for the kind of value this is, as it appears in the
+  /// complaints of a node from 23.
+  pub(super) fn type_name(&self) -> &'static str {
+    match self {
+      Self::Null => "null",
+      Self::Bool(_) => "bool",
+      Self::Number(_) => "number",
+      Self::Text(_) => "string",
+      Self::Array(_) => "array",
+      Self::Object { .. } => "object",
+    }
+  }
+
   /// The first member called `name`; `null` when there is none, or when this
   /// is not an object.
   ///

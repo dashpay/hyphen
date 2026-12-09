@@ -35,6 +35,7 @@ use serde::ser::SerializeMap as _;
 use serde::{Serialize, Serializer};
 use serde_json::Value;
 
+use super::node::{self, Chain, NodeVersion};
 use super::num::{js_parse_float, JsNum, JsValue};
 use super::{html_text, InsightError, InsightResult, Reply};
 use crate::live::state::GovernanceSummary;
@@ -540,48 +541,103 @@ pub(crate) async fn count(State(state): State<AppState>) -> InsightResult {
   }))
 }
 
-/// The most a mainnet superblock at `height` may pay, in base units: the
-/// superblock share of one block's subsidy, times the blocks of one cycle.
-/// Zero for a height that is not a superblock's.
-fn mainnet_payments_limit(height: i32) -> i64 {
-  const SUPERBLOCK_START: i32 = 614_820;
-  const SUPERBLOCK_CYCLE: i32 = 16_616;
-  const SUBSIDY_DECLINE_INTERVAL: i32 = 210_240;
-  /// From this height the superblock share is a fifth, before it a tenth.
-  const LARGER_SHARE_HEIGHT: i32 = 1_987_776;
-  /// The base subsidy at mainnet's difficulty, in base units.
-  const BASE_SUBSIDY: i64 = 5 * 100_000_000;
+/// What a chain's superblock budget follows from: the node's consensus
+/// parameters for it.
+#[derive(Debug, Clone, Copy)]
+struct BudgetSchedule {
+  /// The first height a superblock may have.
+  superblock_start: i32,
+  /// Every height that is a multiple of this is a superblock's.
+  superblock_cycle: i32,
+  /// The superblock share is taken out of the subsidy of blocks after this
+  /// height.
+  share_after: i32,
+  /// From this height the share is a fifth, before it a tenth, and the
+  /// subsidy's base is five coins whatever the difficulty.
+  fixed_base_from: i32,
+  /// The subsidy's base in whole coins before that height, as `(below,
+  /// coins)`: the first entry whose `below` is above the height of the
+  /// block before the superblock applies.
+  ///
+  /// The node works the base out from a difficulty. For this purpose it
+  /// takes a fixed one per chain, so the base depends on the height alone:
+  /// the highest difficulty there is on mainnet, the lowest the chain allows
+  /// on testnet.
+  early_bases: &'static [(i32, i64)],
+}
 
-  if height < SUPERBLOCK_START || height % SUPERBLOCK_CYCLE != 0 {
-    return 0;
-  }
-  let previous = height - 1;
-  let mut subsidy = BASE_SUBSIDY;
-  // One fourteenth less for every interval passed.
-  for _ in 0..previous / SUBSIDY_DECLINE_INTERVAL {
-    subsidy -= subsidy / 14;
-  }
-  // Superblocks began long after the share was introduced, so there is one
-  // at every superblock height.
-  let share = if height >= LARGER_SHARE_HEIGHT {
-    subsidy / 5
-  } else {
-    subsidy / 10
+/// The subsidy falls by a fourteenth every this many blocks, on every chain.
+const SUBSIDY_DECLINE_INTERVAL: i32 = 210_240;
+const COIN: i64 = 100_000_000;
+
+impl BudgetSchedule {
+  const MAINNET: Self = Self {
+    superblock_start: 614_820,
+    superblock_cycle: 16_616,
+    share_after: 328_008,
+    fixed_base_from: 1_987_776,
+    // Superblocks began long after the base had settled at five.
+    early_bases: &[(5_465, 1), (17_000, 25), (i32::MAX, 5)],
   };
-  share * i64::from(SUPERBLOCK_CYCLE)
+
+  const TESTNET: Self = Self {
+    superblock_start: 4_200,
+    superblock_cycle: 24,
+    share_after: 4_100,
+    fixed_base_from: 905_100,
+    early_bases: &[(5_465, 500), (24_000, 153), (i32::MAX, 25)],
+  };
+
+  const fn of(chain: Chain) -> Self {
+    match chain {
+      Chain::Mainnet => Self::MAINNET,
+      Chain::Testnet => Self::TESTNET,
+    }
+  }
+
+  /// The most a superblock at `height` may pay, in base units: the
+  /// superblock share of one block's subsidy, times the blocks of one
+  /// cycle. Zero for a height that is not a superblock's.
+  fn payments_limit(self, height: i32) -> i64 {
+    if height < self.superblock_start || height % self.superblock_cycle != 0 {
+      return 0;
+    }
+    let previous = height - 1;
+    let fixed_base = height >= self.fixed_base_from;
+    let base = if fixed_base {
+      5
+    } else {
+      self
+        .early_bases
+        .iter()
+        .find(|(below, _)| previous < *below)
+        .map_or(5, |(_, coins)| *coins)
+    };
+    let mut subsidy = base * COIN;
+    // One fourteenth less for every interval passed.
+    for _ in 0..previous / SUBSIDY_DECLINE_INTERVAL {
+      subsidy -= subsidy / 14;
+    }
+    if previous <= self.share_after {
+      return 0;
+    }
+    let share = if fixed_base {
+      subsidy / 5
+    } else {
+      subsidy / 10
+    };
+    share * i64::from(self.superblock_cycle)
+  }
 }
 
 /// A block height as it reaches the node from Insight. Insight's RPC client
 /// turns the text into a number with `parseFloat`, and the node takes only a
 /// JSON number that is a 32-bit integer.
-fn node_height(text: &str) -> Result<i32, InsightError> {
+fn node_height(text: &str, node: NodeVersion) -> Result<i32, InsightError> {
   let number = js_parse_float(text);
   if !number.is_finite() {
     // `NaN` and the infinities travel as JSON `null`.
-    return Err(InsightError::coded(
-      RPC_MISC_ERROR,
-      "JSON value is not an integer as expected",
-    ));
+    return Err(node.refuses_null_numbers(&[(1, "index")]));
   }
   if number.fract() != 0.0 || number < f64::from(i32::MIN) || number > f64::from(i32::MAX) {
     return Err(InsightError::coded(
@@ -596,30 +652,30 @@ fn node_height(text: &str) -> Result<i32, InsightError> {
 /// `getsuperblockbudget`.
 ///
 /// The budget follows from the height and the chain's parameters alone. The
-/// daemon knows mainnet's; it is not told the parameters of other networks.
+/// daemon carries those of mainnet and of testnet, and tells the two by the
+/// first block of the index; it is not told the parameters of a devnet.
 ///
 /// # Errors
 ///
 /// `400` with the node's message for a height it would refuse; `503` on a
-/// network other than mainnet.
+/// chain that is neither mainnet nor testnet, and on a storage failure.
 pub(crate) async fn budget(
   State(state): State<AppState>,
   Path(block_index): Path<String>,
 ) -> InsightResult {
-  const MAINNET_P2PKH_VERSION: u8 = 76;
-  if state.p2pkh_version != MAINNET_P2PKH_VERSION {
-    return Err(InsightError::unavailable(
-      "The superblock budget is only known for mainnet",
-    ));
-  }
-  let height = node_height(&block_index)?;
+  // The node refuses a bad height in the same words on every chain.
+  let height = node_height(&block_index, NodeVersion::of(&state))?;
   if height < 0 {
     return Err(InsightError::coded(
       RPC_INVALID_PARAMETER,
       "Block height out of range",
     ));
   }
-  Reply::ok(&RpcReply::of(JsNum::coins(mainnet_payments_limit(height))))
+  let chain = node::chain(&state).await?.ok_or_else(|| {
+    InsightError::unavailable("The superblock budget is only known for mainnet and testnet")
+  })?;
+  let limit = BudgetSchedule::of(chain).payments_limit(height);
+  Reply::ok(&RpcReply::of(JsNum::coins(limit)))
 }
 
 #[cfg(test)]
@@ -627,10 +683,13 @@ mod tests {
   use axum::http::StatusCode;
   use serde_json::{json, Value};
 
+  use super::super::block::tests::block_row;
+  use super::super::node::tests::{mainnet_db, set_node_version, testnet_db, testnet_state};
   use super::super::testing::get;
-  use super::{mainnet_payments_limit, request_id, vote_position};
+  use super::{request_id, vote_position, BudgetSchedule};
   use crate::live::gov::build_object_row;
   use crate::live::state::{GovVote, GovernanceSummary};
+  use crate::rest::hydb_fake::MemDb;
   use crate::rest::AppState;
 
   // What the mainnet node answered to `gobject list all proposals`, the call
@@ -1017,14 +1076,28 @@ mod tests {
     (1_661_600_000, "0.00033232"),
   ];
 
+  /// A daemon on mainnet beside the node the mainnet answers were recorded
+  /// from, at 22.0.
+  fn mainnet() -> AppState {
+    let mut state = crate::tests::app_state();
+    state.hydb = mainnet_db().into_hydb();
+    set_node_version(&state, 220_000);
+    state
+  }
+
+  /// A daemon on testnet beside the node the testnet answers were recorded
+  /// from, at 24.0.
+  fn testnet() -> AppState {
+    let mut state = testnet_state();
+    state.hydb = testnet_db().into_hydb();
+    set_node_version(&state, 240_000);
+    state
+  }
+
   #[tokio::test]
   async fn the_budget_is_the_live_services_at_every_recorded_height() {
     for (height, expected) in BUDGETS {
-      let answer = get(
-        crate::tests::app_state(),
-        &format!("/governance/budget/{height}"),
-      )
-      .await;
+      let answer = get(mainnet(), &format!("/governance/budget/{height}")).await;
       assert_eq!(answer.status, StatusCode::OK, "{height}");
       assert_eq!(answer.content_type, "application/json; charset=utf-8");
       assert_eq!(
@@ -1035,13 +1108,96 @@ mod tests {
     }
   }
 
+  // Heights and budgets as testnet's Insight answered them. Testnet has a
+  // superblock every 24 blocks from 4200, a subsidy whose base follows the
+  // chain's lowest difficulty until height 905100 (500, then 153, then 25
+  // coins) and is five coins after it, and the share doubles at that same
+  // height. Every changing point is here, with a height on each side.
+  const TESTNET_BUDGETS: [(i32, &str); 30] = [
+    (4_176, "0"),
+    (4_199, "0"),
+    (4_200, "1200"),
+    (4_224, "1200"),
+    (5_448, "1200"),
+    (5_472, "367.2"),
+    (16_992, "367.2"),
+    (17_016, "367.2"),
+    (23_976, "367.2"),
+    (24_000, "367.2"),
+    (24_024, "60"),
+    (210_240, "60"),
+    (210_264, "55.71428568"),
+    (420_504, "51.73469376"),
+    (630_744, "48.03935856"),
+    (840_984, "44.60797584"),
+    (905_088, "44.60797584"),
+    (905_112, "17.84319024"),
+    (1_051_200, "17.84319024"),
+    (1_051_224, "16.56867672"),
+    (1_261_464, "15.38519976"),
+    (1_471_704, "14.28625704"),
+    (1_606_881, "0"),
+    (1_606_992, "14.28625704"),
+    (1_607_016, "14.28625704"),
+    (1_681_944, "13.26581016"),
+    (2_102_424, "11.4383772"),
+    (8_409_624, "1.23829464"),
+    (21_024_024, "0.0145128"),
+    (100_000_008, "4.8e-7"),
+  ];
+
+  #[tokio::test]
+  async fn the_testnet_budget_is_the_live_services_at_every_recorded_height() {
+    for (height, expected) in TESTNET_BUDGETS {
+      let answer = get(testnet(), &format!("/governance/budget/{height}")).await;
+      assert_eq!(answer.status, StatusCode::OK, "{height}");
+      assert_eq!(answer.content_type, "application/json; charset=utf-8");
+      assert_eq!(
+        reply_and_id(&answer.body).0,
+        format!(r#"{{"result":{expected}"#),
+        "{height}"
+      );
+    }
+  }
+
+  #[tokio::test]
+  async fn a_later_node_refuses_a_height_in_its_own_words() {
+    // Recorded on testnet, from a node at 24.0. Text that is no number is
+    // refused before the call runs, with another message and code; the
+    // other three are as on mainnet.
+    for (path, expected) in [
+      (
+        "abc",
+        "Wrong type passed:\n{\n    \"Position 1 (index)\": \"JSON value of type null is not of expected type number\"\n}. Code:-3",
+      ),
+      ("-1", "Block height out of range. Code:-8"),
+      ("1.5", "JSON integer out of range. Code:-1"),
+      ("2147483648", "JSON integer out of range. Code:-1"),
+    ] {
+      let answer = get(testnet(), &format!("/governance/budget/{path}")).await;
+      assert_eq!(answer.status, StatusCode::BAD_REQUEST, "{path}");
+      assert_eq!(answer.content_type, "text/html; charset=utf-8");
+      assert_eq!(answer.body, expected, "{path}");
+    }
+  }
+
   #[test]
   fn only_a_superblock_height_has_a_budget() {
-    assert_eq!(mainnet_payments_limit(2_592_096), 682_826_378_160);
-    assert_eq!(mainnet_payments_limit(2_592_095), 0);
-    assert_eq!(mainnet_payments_limit(2_592_097), 0);
-    assert_eq!(mainnet_payments_limit(0), 0);
-    assert_eq!(mainnet_payments_limit(i32::MAX), 0);
+    let mainnet = BudgetSchedule::MAINNET;
+    assert_eq!(mainnet.payments_limit(2_592_096), 682_826_378_160);
+    assert_eq!(mainnet.payments_limit(2_592_095), 0);
+    assert_eq!(mainnet.payments_limit(2_592_097), 0);
+    assert_eq!(mainnet.payments_limit(0), 0);
+    assert_eq!(mainnet.payments_limit(i32::MAX), 0);
+
+    let testnet = BudgetSchedule::TESTNET;
+    assert_eq!(testnet.payments_limit(1_606_992), 1_428_625_704);
+    assert_eq!(testnet.payments_limit(1_606_991), 0);
+    assert_eq!(testnet.payments_limit(1_606_993), 0);
+    assert_eq!(testnet.payments_limit(0), 0);
+    // A height that is one on testnet and none on mainnet, and the reverse.
+    assert_eq!(mainnet.payments_limit(1_606_992), 0);
+    assert_eq!(testnet.payments_limit(2_592_096), 986_268_240);
   }
 
   #[tokio::test]
@@ -1067,11 +1223,7 @@ mod tests {
       ("614820", zero),
       ("2147483647", zero),
     ] {
-      let answer = get(
-        crate::tests::app_state(),
-        &format!("/governance/budget/{path}"),
-      )
-      .await;
+      let answer = get(mainnet(), &format!("/governance/budget/{path}")).await;
       assert_eq!(answer.status, StatusCode::OK, "{path}");
       assert_eq!(reply_and_id(&answer.body).0, expected, "{path}");
     }
@@ -1096,11 +1248,7 @@ mod tests {
       ("4294967296", "JSON integer out of range. Code:-1"),
       ("1e21", "JSON integer out of range. Code:-1"),
     ] {
-      let answer = get(
-        crate::tests::app_state(),
-        &format!("/governance/budget/{path}"),
-      )
-      .await;
+      let answer = get(mainnet(), &format!("/governance/budget/{path}")).await;
       assert_eq!(answer.status, StatusCode::BAD_REQUEST, "{path}");
       assert_eq!(answer.content_type, "text/html; charset=utf-8");
       assert_eq!(answer.body, expected, "{path}");
@@ -1115,14 +1263,44 @@ mod tests {
   }
 
   #[tokio::test]
-  async fn the_budget_is_not_guessed_for_another_network() {
-    let mut state = crate::tests::app_state();
-    state.p2pkh_version = 140;
-    let answer = get(state, "/governance/budget/2592096").await;
-    assert_eq!(answer.status, StatusCode::SERVICE_UNAVAILABLE);
-    assert_eq!(
-      answer.body,
-      "The superblock budget is only known for mainnet"
-    );
+  async fn the_budget_is_not_guessed_for_another_chain() {
+    let unknown = "The superblock budget is only known for mainnet and testnet";
+    // A devnet: testnet's addresses over a first block of its own.
+    let mut devnet = testnet_state();
+    devnet.hydb = MemDb::new()
+      .with_block(block_row(0, &"11".repeat(32), UNKNOWN, 0x207f_ffff))
+      .into_hydb();
+    // An index that has not reached its first block.
+    let empty = crate::tests::app_state();
+    // Testnet's blocks under mainnet's address version: the configuration
+    // says mainnet, the chain says testnet, and neither budget is given.
+    let mut mismatched = crate::tests::app_state();
+    mismatched.hydb = testnet_db().into_hydb();
+    // And the reverse.
+    let mut reversed = testnet_state();
+    reversed.hydb = mainnet_db().into_hydb();
+    for state in [devnet, empty, mismatched, reversed] {
+      for height in [2_592_096, 1_606_992] {
+        let answer = get(state.clone(), &format!("/governance/budget/{height}")).await;
+        assert_eq!(answer.status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(answer.content_type, "text/html; charset=utf-8");
+        assert_eq!(answer.body, unknown);
+      }
+      // A height the node refuses is refused there too, in its words.
+      let answer = get(state, "/governance/budget/-1").await;
+      assert_eq!(answer.status, StatusCode::BAD_REQUEST);
+      assert_eq!(answer.body, "Block height out of range. Code:-8");
+    }
+  }
+
+  #[tokio::test]
+  async fn each_chain_gets_its_own_budget() {
+    // 2592096 is a superblock height on both chains, with different
+    // budgets. The mainnet figure is recorded; testnet's follows from the
+    // schedule the recorded testnet heights confirm.
+    let answer = get(mainnet(), "/governance/budget/2592096").await;
+    assert_eq!(reply_and_id(&answer.body).0, r#"{"result":6828.2637816"#);
+    let answer = get(testnet(), "/governance/budget/2592096").await;
+    assert_eq!(reply_and_id(&answer.body).0, r#"{"result":9.8626824"#);
   }
 }

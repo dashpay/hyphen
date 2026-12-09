@@ -132,7 +132,10 @@ pub struct BestChainLock {
   pub height: u32,
   pub signature: String,
   pub known_block: bool,
-  pub hex: String,
+  /// The whole ChainLock message. The node gives it from 22.1; a 22.0 node
+  /// answers with the four members above.
+  #[serde(default)]
+  pub hex: Option<String>,
 }
 
 /// JSON-RPC transport for node methods that are not available over REST.
@@ -1009,7 +1012,30 @@ mod tests {
         height: 42,
         signature: "22".repeat(96),
         known_block: true,
-        hex: "33".repeat(128),
+        hex: Some("33".repeat(128)),
+      }
+    );
+  }
+
+  #[test]
+  fn decode_best_chainlock_reads_the_answer_of_a_node_without_hex() {
+    // A 22.0 node answers with four members.
+    let chainlock = decode_best_chainlock(serde_json::json!({
+      "blockhash": "11".repeat(32),
+      "height": 42,
+      "signature": "22".repeat(96),
+      "known_block": true,
+    }))
+    .expect("best chainlock should decode");
+
+    assert_eq!(
+      chainlock,
+      BestChainLock {
+        blockhash: "11".repeat(32),
+        height: 42,
+        signature: "22".repeat(96),
+        known_block: true,
+        hex: None,
       }
     );
   }

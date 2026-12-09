@@ -13,12 +13,13 @@ use axum::extract::{Path, RawQuery, State};
 use dash_types::codec::BaseCodec;
 use dash_types::Hashable;
 use hyphen_db::query::{HyDbQrTxDetail, HyDbQrTxIn, HyDbQrTxOut, HYDB_TX_IO_CAP};
-use hyphen_db::{HyDbHash, HyDbHeight, HyDbTxType};
+use hyphen_db::{HyDbHash, HyDbHeight};
 use serde::Serialize;
-use serde_json::Value;
 
 use super::asm;
+use super::node::NodeVersion;
 use super::num::{coins_fixed8, JsNum};
+use super::special::{self, AddressVersions, Objects};
 use super::{
   block, db_err, html_text, js_parse_int, query_param, reorganised, unix_now, InsightError,
   InsightResult, Reply,
@@ -29,6 +30,8 @@ use crate::utils::{self, HashEndian};
 
 /// The node's error code for a bad parameter.
 const RPC_INVALID_PARAMETER: i32 = -8;
+/// The node's error code for an unknown block or transaction.
+const RPC_INVALID_ADDRESS_OR_KEY: i32 = -5;
 const HASH_HEX_LEN: usize = 64;
 /// Insight pages `/txs` ten transactions at a time.
 pub(super) const PAGE_LENGTH: usize = 10;
@@ -68,8 +71,9 @@ pub(super) struct TxBody {
   #[serde(skip_serializing_if = "Option::is_none")]
   fees: Option<JsNum>,
   txlock: bool,
-  #[serde(rename = "cbTx", skip_serializing_if = "Option::is_none")]
-  cb_tx: Option<CbTx>,
+  /// The one object a special transaction's payload is described by.
+  #[serde(flatten)]
+  objects: Objects,
 }
 
 #[derive(Debug, Serialize)]
@@ -131,23 +135,6 @@ struct ScriptPubKey {
   kind: Option<&'static str>,
 }
 
-/// The coinbase payload as the node's verbose transaction JSON prints it.
-#[derive(Debug, Serialize)]
-struct CbTx {
-  version: Value,
-  height: Value,
-  #[serde(rename = "merkleRootMNList")]
-  merkle_root_mn_list: String,
-  #[serde(rename = "merkleRootQuorums", skip_serializing_if = "Option::is_none")]
-  merkle_root_quorums: Option<String>,
-  #[serde(rename = "bestCLHeightDiff", skip_serializing_if = "Option::is_none")]
-  best_cl_height_diff: Option<Value>,
-  #[serde(rename = "bestCLSignature", skip_serializing_if = "Option::is_none")]
-  best_cl_signature: Option<String>,
-  #[serde(rename = "creditPoolBalance", skip_serializing_if = "Option::is_none")]
-  credit_pool_balance: Option<JsNum>,
-}
-
 #[derive(Debug, Serialize)]
 struct RawTxBody {
   rawtx: String,
@@ -164,7 +151,45 @@ struct TxPageBody {
 struct Special {
   kind: u16,
   extra_payload: Vec<u8>,
-  cb_tx: Option<CbTx>,
+  objects: Objects,
+}
+
+impl Special {
+  /// Read the type, the payload and the payload's object off a transaction
+  /// of version 3, as a node of version `node` describes them.
+  ///
+  /// The type is read from the transaction itself and not from the index,
+  /// which files the types it has no table for as plain transactions. A
+  /// payload that does not decode shows as its bytes alone, as it does when
+  /// the node cannot read it.
+  fn of(tx: &dash_primitives::Transaction, node: NodeVersion, versions: AddressVersions) -> Self {
+    let kind = ((tx.raw_version() >> 16) & 0xffff) as u16;
+    let objects = match tx.decode_payload() {
+      Some(Ok(payload)) if kind != 0 => special::objects(&payload, node, versions),
+      _ => Objects::default(),
+    };
+    Self {
+      kind,
+      extra_payload: tx.extra_payload().clone(),
+      objects,
+    }
+  }
+
+  /// The three members and the object, each present only when Insight
+  /// prints it: the type when it is not zero, the payload when it is not
+  /// empty.
+  fn into_members(self) -> (Option<u16>, Option<usize>, Option<String>, Objects) {
+    if self.kind == 0 {
+      return (None, None, None, Objects::default());
+    }
+    let filled = !self.extra_payload.is_empty();
+    (
+      Some(self.kind),
+      filled.then_some(self.extra_payload.len()),
+      filled.then(|| hex::encode(&self.extra_payload)),
+      self.objects,
+    )
+  }
 }
 
 /// The block a transaction is in, as far as its JSON needs it.
@@ -285,23 +310,12 @@ impl<'a> Context<'a> {
   }
 
   async fn special(&mut self, detail: &HyDbQrTxDetail) -> Result<Special, InsightError> {
-    let (p2pkh, p2sh) = (self.state.p2pkh_version, self.state.p2sh_version);
+    let node = NodeVersion::of(self.state);
+    let versions = address_versions(self.state);
     let tx = self
       .raw_tx(&detail.txid, detail.block_height.get(), detail.block_pos)
       .await?;
-    let kind = ((tx.raw_version() >> 16) & 0xffff) as u16;
-    let cb_tx = match tx.decode_payload() {
-      Some(Ok(payload @ dash_primitives::SpecialPayload::CoinbaseCommitment(_))) => {
-        let (_, stored) = crate::tx::payload_for_storage(&payload, &[], p2pkh, p2sh);
-        cb_tx(&stored)
-      }
-      _ => None,
-    };
-    Ok(Special {
-      kind,
-      extra_payload: tx.extra_payload().clone(),
-      cb_tx,
-    })
+    Ok(Special::of(tx, node, versions))
   }
 
   /// The height of the block that holds the transaction spending an output.
@@ -334,10 +348,12 @@ impl<'a> Context<'a> {
     // The stored version may be the whole wire field; Insight shows the low
     // sixteen bits.
     let version = i32::from(detail.version as i16);
-    let special = if version == SPECIAL_TX_VERSION && detail.tx_type != HyDbTxType::Normal {
-      Some(self.special(detail).await?)
+    // Every transaction of version 3 is read back from its block: whether
+    // it is a special one is in its bytes.
+    let (kind, extra_payload_size, extra_payload, objects) = if version == SPECIAL_TX_VERSION {
+      self.special(detail).await?.into_members()
     } else {
-      None
+      (None, None, None, Objects::default())
     };
 
     let is_coinbase = detail.inputs.first().is_some_and(|input| input.coinbase);
@@ -382,15 +398,6 @@ impl<'a> Context<'a> {
     let chainlocked = self
       .chainlock_height
       .is_some_and(|locked| i64::from(height) <= locked);
-    let (kind, extra_payload_size, extra_payload, cb_tx) = match special {
-      Some(special) => (
-        (special.kind != 0).then_some(special.kind),
-        (!special.extra_payload.is_empty()).then_some(special.extra_payload.len()),
-        (!special.extra_payload.is_empty()).then(|| hex::encode(&special.extra_payload)),
-        special.cb_tx,
-      ),
-      None => (None, None, None, None),
-    };
 
     Ok(TxBody {
       txid: utils::view_hex(&txid_bytes, HashEndian::Ser),
@@ -412,7 +419,7 @@ impl<'a> Context<'a> {
       value_in: (!is_coinbase).then(|| JsNum::coins(value_in)),
       fees: (!is_coinbase).then(|| JsNum::coins(value_in - value_out)),
       txlock: chainlocked || self.state.live_state.has_islock(&txid_bytes),
-      cb_tx,
+      objects,
     })
   }
 
@@ -425,24 +432,17 @@ impl<'a> Context<'a> {
     let version = i32::from(tx.version);
     // Type and payload are not kept on the live row; read them back from
     // the raw transaction. A row that does not decode shows as a plain one.
-    let special = (version == SPECIAL_TX_VERSION)
+    let (kind, extra_payload_size, extra_payload, objects) = (version == SPECIAL_TX_VERSION)
       .then(|| crate::consensus::decode::<dash_primitives::Transaction>(&tx.raw_tx).ok())
       .flatten()
-      .map(|decoded| {
-        (
-          ((decoded.raw_version() >> 16) & 0xffff) as u16,
-          decoded.extra_payload().clone(),
+      .map_or((None, None, None, Objects::default()), |decoded| {
+        Special::of(
+          &decoded,
+          NodeVersion::of(self.state),
+          address_versions(self.state),
         )
-      })
-      .filter(|(kind, _)| *kind != 0);
-    let (kind, extra_payload_size, extra_payload) = match special {
-      Some((kind, payload)) => (
-        Some(kind),
-        (!payload.is_empty()).then_some(payload.len()),
-        (!payload.is_empty()).then(|| hex::encode(&payload)),
-      ),
-      None => (None, None, None),
-    };
+        .into_members()
+      });
 
     let vin = tx
       .inputs
@@ -507,8 +507,16 @@ impl<'a> Context<'a> {
       value_in: Some(JsNum::coins(value_in)),
       fees: Some(JsNum::coins(value_in - value_out)),
       txlock: self.state.live_state.has_islock(&tx.txid),
-      cb_tx: None,
+      objects,
     }
+  }
+}
+
+/// The address versions the daemon is configured with.
+fn address_versions(state: &AppState) -> AddressVersions {
+  AddressVersions {
+    p2pkh: state.p2pkh_version,
+    p2sh: state.p2sh_version,
   }
 }
 
@@ -602,30 +610,20 @@ fn address_script_kind(script: &[u8]) -> Option<&'static str> {
   }
 }
 
-/// Rename the stored coinbase payload to the node's field names.
-fn cb_tx(stored: &Value) -> Option<CbTx> {
-  let display_hash = |key: &str| {
-    let bytes = hex::decode(stored.get(key)?.as_str()?).ok()?;
-    Some(utils::view_hex(&bytes, HashEndian::Ser))
-  };
-  Some(CbTx {
-    version: stored.get("version")?.clone(),
-    height: stored.get("height")?.clone(),
-    merkle_root_mn_list: display_hash("merkleRootMnList")?,
-    merkle_root_quorums: display_hash("merkleRootQuorums"),
-    best_cl_height_diff: stored
-      .get("bestClHeightDiff")
-      .filter(|value| !value.is_null())
-      .cloned(),
-    best_cl_signature: stored
-      .get("bestClSignature")
-      .and_then(Value::as_str)
-      .map(str::to_owned),
-    credit_pool_balance: stored
-      .get("creditPoolBalance")
-      .and_then(Value::as_i64)
-      .map(JsNum::coins),
-  })
+/// The node's refusal to hand out the first block's coinbase. That
+/// transaction is in no index of the node: its output can never be spent,
+/// and the node treats it as no ordinary transaction.
+fn genesis_coinbase() -> InsightError {
+  InsightError::coded(
+    RPC_INVALID_ADDRESS_OR_KEY,
+    "The genesis block coinbase is not considered an ordinary transaction and cannot be retrieved",
+  )
+}
+
+/// Whether `detail` is the coinbase of the first block, the one transaction
+/// at height zero.
+fn is_genesis_coinbase(detail: &HyDbQrTxDetail) -> bool {
+  detail.block_height.get() == 0
 }
 
 /// Check a transaction id the way the node does, with its messages.
@@ -715,7 +713,8 @@ fn pending(state: &AppState, txid: &HyDbHash) -> Option<Arc<MempoolTx>> {
 /// # Errors
 ///
 /// `400` with the node's message for a malformed id, `404` for an id that is
-/// neither on the chain nor in the mempool view, `503` on a storage failure.
+/// neither on the chain nor in the mempool view and for the coinbase of the
+/// first block, `503` on a storage failure.
 pub(crate) async fn show(State(state): State<AppState>, Path(txid): Path<String>) -> InsightResult {
   let hash = parse_txid(&txid)?;
   let Some(detail) = load(&state, hash).await? else {
@@ -723,6 +722,10 @@ pub(crate) async fn show(State(state): State<AppState>, Path(txid): Path<String>
     let context = Context::new(&state).await?;
     return Reply::ok(&context.transform_pending(&tx, unix_now()));
   };
+  // The node refuses this one with the code Insight answers `404` for.
+  if is_genesis_coinbase(&detail) {
+    return Err(InsightError::NotFound);
+  }
   let mut context = Context::new(&state).await?;
   Reply::ok(&context.transform(&detail).await?)
 }
@@ -749,6 +752,9 @@ pub(crate) async fn show_raw(
       rawtx: hex::encode(&tx.raw_tx),
     });
   };
+  if is_genesis_coinbase(&detail) {
+    return Err(InsightError::NotFound);
+  }
   let mut context = Context::new(&state).await?;
   let tx = context
     .raw_tx(&detail.txid, detail.block_height.get(), detail.block_pos)
@@ -766,10 +772,10 @@ pub(crate) async fn show_raw(
 ///
 /// # Errors
 ///
-/// `400` with the node's message for a malformed or out-of-range block or
-/// an address the node would refuse, `404` for an unknown block, `503` when
-/// neither `block` nor `address` is given, for a page Insight refuses, or on
-/// a storage failure.
+/// `400` with the node's message for a malformed or out-of-range block, an
+/// address the node would refuse, or a page that holds the first block's
+/// coinbase; `404` for an unknown block; `503` when neither `block` nor
+/// `address` is given, for a page Insight refuses, or on a storage failure.
 pub(crate) async fn list(
   State(state): State<AppState>,
   RawQuery(query): RawQuery,
@@ -807,6 +813,11 @@ pub(crate) async fn list(
     let detail = load(&state, hash)
       .await?
       .ok_or_else(|| InsightError::unavailable("Transaction of block is not indexed"))?;
+    // Insight asks the node for each transaction of the page and fails the
+    // page with the node's refusal of this one. A page past it is served.
+    if is_genesis_coinbase(&detail) {
+      return Err(genesis_coinbase());
+    }
     txs.push(context.transform(&detail).await?);
   }
   Reply::ok(&TxPageBody {
@@ -856,9 +867,11 @@ pub(crate) mod tests {
   use axum::http::StatusCode;
   use hyphen_db::query::{HyDbQrBlockDetail, HyDbQrTxDetail, HyDbQrTxIn, HyDbQrTxOut};
   use hyphen_db::{HyDbAddress, HyDbHash, HyDbHeight, HyDbOutpoint, HyDbTxType};
+  use serde::Deserialize;
   use serde_json::Value;
 
   use super::super::block::tests::{block_row, ser_hash};
+  use super::super::node::tests::set_node_version;
   use super::super::testing::get;
   use crate::live::state::{ChainLockSnapshot, MempoolTx, MempoolTxInput, MempoolTxOutput};
   use crate::rest::hydb_fake::MemDb;
@@ -1025,6 +1038,7 @@ pub(crate) mod tests {
       block_hash: vec![0x11; 32],
       block_height: Some(TIP_HEIGHT as i32),
       core_height: Some(TIP_HEIGHT as i32),
+      signature: Vec::new(),
       raw_chainlock: Vec::new(),
       seen_at: 0,
     });
@@ -1217,6 +1231,7 @@ pub(crate) mod tests {
       block_hash: vec![0x22; 32],
       block_height: Some(BLOCK_HEIGHT as i32),
       core_height: Some(BLOCK_HEIGHT as i32),
+      signature: Vec::new(),
       raw_chainlock: Vec::new(),
       seen_at: 0,
     });
@@ -1231,6 +1246,7 @@ pub(crate) mod tests {
       block_hash: hex::decode(BLOCK_HASH).expect("hash hex"),
       block_height: Some(BLOCK_HEIGHT as i32),
       core_height: Some(BLOCK_HEIGHT as i32),
+      signature: Vec::new(),
       raw_chainlock: Vec::new(),
       seen_at: 0,
     });
@@ -1359,6 +1375,7 @@ pub(crate) mod tests {
       block_hash: vec![0x11; 32],
       block_height: Some(2_585_065),
       core_height: Some(2_585_065),
+      signature: Vec::new(),
       raw_chainlock: Vec::new(),
       seen_at: 0,
     });
@@ -1367,5 +1384,398 @@ pub(crate) mod tests {
       answer.body,
       r#"{"txid":"732d33ce3dd39f929fb4a7028d4748bc9ea46ede249362ccea886da413d4887d","version":1,"locktime":0,"vin":[{"coinbase":"0164010f062f503253482f","sequence":4294967295,"n":0}],"vout":[{"value":"500.00000000","n":0,"scriptPubKey":{"hex":"210249d65cbbad4325cc9a765e27733d740f1905567366d581bd1e58f1391562a158ac","asm":"0249d65cbbad4325cc9a765e27733d740f1905567366d581bd1e58f1391562a158 OP_CHECKSIG"},"spentTxId":"2e98aa905859bc466124416abacb587fa18634f1d93d50a4724b77ee5c75fdac","spentIndex":109,"spentHeight":13745}],"blockhash":"00000fcef4b9e3b5aa2371dc7f310a8cc2e27171121d656e77f59464e7c0d400","blockheight":100,"confirmations":2584966,"time":1390103944,"blocktime":1390103944,"isCoinBase":true,"valueOut":500,"size":106,"txlock":true}"#
     );
+  }
+
+  // Special transactions of testnet as its Insight served them, beside a
+  // node at 24.0: every type, and every payload version of each type that
+  // the chain holds. With each answer goes the raw transaction, as the
+  // daemon's own test bench cut it from the stored block.
+  const TESTNET_SPECIAL: &str = include_str!("fixtures/testnet-special-txs.json");
+  // The one quorum commitment recorded on mainnet, beside a node at 22.0. A
+  // commitment has no inputs and no outputs, so its raw form is the payload
+  // the answer prints behind a fixed header.
+  const MAINNET_COMMITMENT: &str = include_str!("fixtures/mainnet-qctx-2300004.json");
+
+  #[derive(Debug, Deserialize)]
+  struct Recorded {
+    name: String,
+    rawtx: String,
+    answer: String,
+  }
+
+  /// A state that holds one recorded transaction, its block and the
+  /// spenders of its outputs, under a tip and a ChainLock as they stood when
+  /// the answer was given.
+  ///
+  /// The index row is rebuilt from the answer, as in the tests above, so an
+  /// input's address and amount are whatever the answer says. The block is
+  /// made up around the transaction: a blank header and the transaction
+  /// alone. What is under test is everything read from the transaction's own
+  /// bytes: its type, its payload and the payload's object.
+  fn state_of(recorded: &Recorded, (p2pkh, p2sh): (u8, u8), node_version: u64) -> AppState {
+    let tx = json(&recorded.answer);
+    let height = tx["blockheight"].as_u64().expect("blockheight") as u32;
+    let confirmations = tx["confirmations"].as_u64().expect("confirmations") as u32;
+    let tip = height + confirmations - 1;
+    let block_hash = text(&tx["blockhash"]);
+    let mut block = block_row(height, block_hash, &"00".repeat(32), 0x1e0f_fff0);
+    block.time = tx["time"].as_i64().expect("time");
+    let mut raw_block = vec![0_u8; 80];
+    raw_block.push(1);
+    raw_block.extend(hex::decode(&recorded.rawtx).expect("raw transaction hex"));
+
+    let mut db = MemDb::new()
+      .with_block(block)
+      .with_raw_block(ser_hash(block_hash), raw_block)
+      .with_tip(tip, [0x11; 32]);
+    for vout in tx["vout"].as_array().expect("vout") {
+      if let Some(spender) = vout["spentTxId"].as_str() {
+        let spent_at = vout["spentHeight"].as_u64().expect("spentHeight") as u32;
+        db = db.with_tx(spender_row(spender, spent_at));
+      }
+    }
+    db = db.with_tx(tx_row(&tx, 0));
+
+    let mut state = crate::tests::app_state();
+    state.p2pkh_version = p2pkh;
+    state.p2sh_version = p2sh;
+    state.hydb = db.into_hydb();
+    set_node_version(&state, node_version);
+    state.live_state.set_chainlock(ChainLockSnapshot {
+      block_hash: vec![0x11; 32],
+      block_height: Some(tip as i32),
+      core_height: Some(tip as i32),
+      signature: Vec::new(),
+      raw_chainlock: Vec::new(),
+      seen_at: 0,
+    });
+    state
+  }
+
+  const TESTNET_VERSIONS: (u8, u8) = (140, 19);
+
+  fn testnet_special() -> Vec<Recorded> {
+    serde_json::from_str(TESTNET_SPECIAL).expect("fixture json")
+  }
+
+  #[tokio::test]
+  async fn special_transactions_match_the_testnet_answers_byte_for_byte() {
+    let recorded = testnet_special();
+    for entry in &recorded {
+      let txid = text(&json(&entry.answer)["txid"]).to_owned();
+      let state = state_of(entry, TESTNET_VERSIONS, 240_000);
+      let answer = get(state.clone(), &format!("/tx/{txid}")).await;
+      assert_eq!(answer.status, StatusCode::OK, "{}", entry.name);
+      assert_eq!(answer.body, entry.answer, "{}", entry.name);
+
+      // In a list the transaction reads the same. The made-up block holds
+      // this one transaction; where an output was spent in the same real
+      // block, the spender's row would be listed with it, so that case is
+      // left to the single lookup.
+      let tx = json(&entry.answer);
+      let spent_in_block = tx["vout"]
+        .as_array()
+        .expect("vout")
+        .iter()
+        .any(|vout| vout["spentHeight"] == tx["blockheight"]);
+      if !spent_in_block {
+        let block = text(&tx["blockhash"]);
+        let answer = get(state, &format!("/txs?block={block}")).await;
+        assert_eq!(
+          answer.body,
+          format!(r#"{{"pagesTotal":1,"txs":[{}]}}"#, entry.answer),
+          "{}",
+          entry.name
+        );
+      }
+    }
+
+    // What the recordings cover, so that a fixture that lost entries fails
+    // here: the member Insight adds for each type, and how many answers
+    // carry it. Asset locks and unlocks carry none of the seven.
+    let count = |member: &str| {
+      recorded
+        .iter()
+        .filter(|entry| json(&entry.answer).get(member).is_some())
+        .count()
+    };
+    assert_eq!(count("proRegTx"), 7);
+    assert_eq!(count("proUpServTx"), 7);
+    assert_eq!(count("proUpRegTx"), 6);
+    assert_eq!(count("proUpRevTx"), 6);
+    assert_eq!(count("cbTx"), 9);
+    assert_eq!(count("qcTx"), 3);
+    assert_eq!(count("mnhfTx"), 2);
+    let kind = |kind: u64| {
+      recorded
+        .iter()
+        .filter(|entry| json(&entry.answer)["type"].as_u64() == Some(kind))
+        .count()
+    };
+    assert_eq!(kind(8), 2);
+    assert_eq!(kind(9), 3);
+    assert_eq!(recorded.len(), 45);
+  }
+
+  #[tokio::test]
+  async fn the_mainnet_commitment_matches_the_live_answer_byte_for_byte() {
+    let entry: Recorded = serde_json::from_str(MAINNET_COMMITMENT).expect("fixture json");
+    let txid = text(&json(&entry.answer)["txid"]).to_owned();
+    let answer = get(state_of(&entry, (76, 16), 220_000), &format!("/tx/{txid}")).await;
+    assert_eq!(answer.status, StatusCode::OK);
+    assert_eq!(answer.body, entry.answer, "{}", entry.name);
+  }
+
+  #[tokio::test]
+  async fn a_node_before_23_describes_a_registration_with_one_service() {
+    // No answer of a node before 23 was recorded for a provider
+    // transaction on Insight. The form is the one the node's sources of
+    // that time give, and the one another explorer's node showed on
+    // mainnet (see the tests of the object builder). Everything outside the
+    // object is as recorded.
+    let recorded = testnet_special();
+    let entry = recorded
+      .iter()
+      .find(|entry| entry.name.starts_with("proRegTx v1 at 7090"))
+      .expect("the first registration");
+    let later = json(&entry.answer);
+    let txid = text(&later["txid"]);
+    let answer = get(
+      state_of(entry, TESTNET_VERSIONS, 220_000),
+      &format!("/tx/{txid}"),
+    )
+    .await;
+    let served = json(&answer.body);
+    assert_eq!(served["proRegTx"]["service"], "173.61.30.231:19013");
+    assert!(served["proRegTx"].get("addresses").is_none());
+    // The members both forms have are the same.
+    for member in [
+      "version",
+      "type",
+      "collateralHash",
+      "collateralIndex",
+      "ownerAddress",
+      "votingAddress",
+      "payoutAddress",
+      "pubKeyOperator",
+      "operatorReward",
+      "inputsHash",
+    ] {
+      assert_eq!(
+        served["proRegTx"][member], later["proRegTx"][member],
+        "{member}"
+      );
+    }
+    let mut outside = served.clone();
+    let mut expected = later.clone();
+    for value in [&mut outside, &mut expected] {
+      value
+        .as_object_mut()
+        .expect("transaction object")
+        .remove("proRegTx");
+    }
+    assert_eq!(outside, expected);
+  }
+
+  #[tokio::test]
+  async fn a_special_transaction_in_the_mempool_carries_its_object() {
+    // Not recorded: Insight asks the node the same question for a
+    // transaction that waits as for one in a block, and the node describes
+    // the payload either way.
+    let recorded = testnet_special();
+    let entry = recorded
+      .iter()
+      .find(|entry| entry.name.starts_with("proUpRegTx v3"))
+      .expect("a registrar update");
+    let mined = json(&entry.answer);
+    let txid = text(&mined["txid"]);
+    let mut state = crate::tests::app_state();
+    state.p2pkh_version = 140;
+    state.p2sh_version = 19;
+    state.hydb = MemDb::new().with_tip(1_607_000, [0x11; 32]).into_hydb();
+    state.live.mempool = true;
+    set_node_version(&state, 240_000);
+    state.live_state.insert_mempool_tx(pending_row(
+      &mined,
+      hex::decode(&entry.rawtx).expect("raw transaction hex"),
+    ));
+    let answer = get(state, &format!("/tx/{txid}")).await;
+    assert_eq!(answer.status, StatusCode::OK);
+    let served = json(&answer.body);
+    for member in ["type", "extraPayloadSize", "extraPayload", "proUpRegTx"] {
+      assert_eq!(served[member], mined[member], "{member}");
+    }
+    assert_eq!(served["blockheight"], -1);
+  }
+
+  /// A transaction of version 3 with neither inputs nor outputs, of the
+  /// given type and payload, with its index row as the indexer files a type
+  /// it has no table for: a plain transaction.
+  fn bare_special(kind: u16, payload: &[u8]) -> (String, AppState) {
+    let mut raw = vec![3, 0];
+    raw.extend(kind.to_le_bytes());
+    raw.extend([0, 0, 0, 0, 0, 0]);
+    if kind != 0 {
+      raw.push(payload.len() as u8);
+      raw.extend(payload);
+    }
+    let decoded: dash_primitives::Transaction = crate::consensus::decode(&raw).expect("decodes");
+    let txid = *dash_types::Hashable::hash(&decoded).as_bytes();
+    let block_hash = "22".repeat(32);
+    let mut raw_block = vec![0_u8; 80];
+    raw_block.push(1);
+    raw_block.extend(&raw);
+    let row = HyDbQrTxDetail {
+      txid: HyDbHash(txid),
+      block_height: HyDbHeight::new(1_600_000),
+      block_pos: 0,
+      version: 3,
+      tx_type: HyDbTxType::Normal,
+      lock_time: 0,
+      size: raw.len() as i32,
+      value_out: 0,
+      fee: None,
+      inputs: Vec::new(),
+      outputs: Vec::new(),
+      payload: None,
+    };
+    let mut state = crate::tests::app_state();
+    state.hydb = MemDb::new()
+      .with_block(block_row(
+        1_600_000,
+        &block_hash,
+        &"00".repeat(32),
+        0x1e0f_fff0,
+      ))
+      .with_raw_block(ser_hash(&block_hash), raw_block)
+      .with_tx(row)
+      .with_tip(1_600_000, ser_hash(&block_hash))
+      .into_hydb();
+    let display: Vec<u8> = txid.iter().rev().copied().collect();
+    (hex::encode(display), state)
+  }
+
+  #[tokio::test]
+  async fn the_type_is_read_from_the_transaction_and_not_from_the_index() {
+    // Made up: no transaction of these types was recorded. Type 10 is one
+    // the index files as plain; Insight shows the type and the payload of
+    // any special transaction, and an object only for seven types.
+    let (txid, state) = bare_special(10, &[0xab, 0xcd]);
+    let answer = get(state, &format!("/tx/{txid}")).await;
+    assert_eq!(answer.status, StatusCode::OK);
+    assert!(
+      answer.body.starts_with(&format!(
+        r#"{{"txid":"{txid}","version":3,"type":10,"locktime":0,"extraPayloadSize":2,"extraPayload":"abcd","vin":[],"vout":[],"#
+      )),
+      "{}",
+      answer.body
+    );
+    assert!(
+      answer.body.ends_with(r#""txlock":false}"#),
+      "{}",
+      answer.body
+    );
+
+    // Version 3 with type zero is a plain transaction and shows no type.
+    let (txid, state) = bare_special(0, &[]);
+    let answer = get(state, &format!("/tx/{txid}")).await;
+    assert!(
+      answer.body.starts_with(&format!(
+        r#"{{"txid":"{txid}","version":3,"locktime":0,"vin":[],"vout":[],"#
+      )),
+      "{}",
+      answer.body
+    );
+  }
+
+  // Testnet's first block and its coinbase.
+  const TESTNET_GENESIS: &str = "00000bafbc94add76cb75e2ec92894837288a481e5c005f6563d91623bf8bc2c";
+  const TESTNET_GENESIS_COINBASE: &str =
+    "e0028eb9648db56b1ac77cf090b99048a8007e2bb64b68f092c03c7f56a662c7";
+
+  /// Testnet's first two blocks as the index holds them: the first block's
+  /// coinbase is a row like any other.
+  fn genesis_state() -> AppState {
+    let coinbase = |txid: &str, height: u32| HyDbQrTxDetail {
+      txid: HyDbHash(ser_hash(txid)),
+      block_height: HyDbHeight::new(height),
+      block_pos: 0,
+      version: 1,
+      tx_type: HyDbTxType::Normal,
+      lock_time: 0,
+      size: 225,
+      value_out: 5_000_000_000,
+      fee: None,
+      inputs: vec![HyDbQrTxIn {
+        vin_index: 0,
+        prev_outpoint: None,
+        coinbase: true,
+        prev_address: None,
+        prev_value: None,
+        script_sig: vec![0x04, 0xff, 0xff, 0x00, 0x1d],
+        sequence: 4_294_967_295,
+      }],
+      outputs: Vec::new(),
+      payload: None,
+    };
+    let second = "0000047d24635e347be3aaaeb66c26be94901a2f962feccd4f95090191f208c1";
+    let second_coinbase = "b4fd581bc4bfe51a5a66d8b823bd6ee2b492f0ddc44cf7e820550714cedc117f";
+    let mut state = crate::tests::app_state();
+    state.p2pkh_version = 140;
+    state.p2sh_version = 19;
+    state.hydb = MemDb::new()
+      .with_block(block_row(0, TESTNET_GENESIS, &"00".repeat(32), 0x1e0f_fff0))
+      .with_block(block_row(1, second, TESTNET_GENESIS, 0x1e0f_fff0))
+      .with_tx(coinbase(TESTNET_GENESIS_COINBASE, 0))
+      .with_tx(coinbase(second_coinbase, 1))
+      .with_tip(1, ser_hash(second))
+      .into_hydb();
+    state
+  }
+
+  #[tokio::test]
+  async fn the_first_blocks_coinbase_is_refused_as_the_node_refuses_it() {
+    // Recorded on testnet, for the single lookups and for the page by the
+    // block's hash; by height and with a page number of zero it is the same
+    // page. The node hands out no such transaction; Insight answers the
+    // single lookups with its plain 404 and fails the block's page with the
+    // node's own words.
+    for path in [
+      format!("/tx/{TESTNET_GENESIS_COINBASE}"),
+      format!("/rawtx/{TESTNET_GENESIS_COINBASE}"),
+    ] {
+      let answer = get(genesis_state(), &path).await;
+      assert_eq!(answer.status, StatusCode::NOT_FOUND, "{path}");
+      assert_eq!(answer.content_type, "text/html; charset=utf-8", "{path}");
+      assert_eq!(answer.body, "Not found", "{path}");
+    }
+    for path in [
+      format!("/txs?block={TESTNET_GENESIS}"),
+      "/txs?block=0".to_owned(),
+      format!("/txs?block={TESTNET_GENESIS}&pageNum=0"),
+    ] {
+      let answer = get(genesis_state(), &path).await;
+      assert_eq!(answer.status, StatusCode::BAD_REQUEST, "{path}");
+      assert_eq!(answer.content_type, "text/html; charset=utf-8", "{path}");
+      assert_eq!(
+        answer.body,
+        "The genesis block coinbase is not considered an ordinary transaction and cannot be retrieved. Code:-5",
+        "{path}"
+      );
+    }
+    // Recorded: a page past the coinbase asks the node for nothing.
+    let answer = get(
+      genesis_state(),
+      &format!("/txs?block={TESTNET_GENESIS}&pageNum=1"),
+    )
+    .await;
+    assert_eq!(answer.status, StatusCode::OK);
+    assert_eq!(answer.body, r#"{"pagesTotal":1,"txs":[]}"#);
+    // The second block's coinbase is an ordinary transaction.
+    let answer = get(genesis_state(), "/txs?block=1").await;
+    assert_eq!(answer.status, StatusCode::OK);
+    assert!(answer
+      .body
+      .starts_with(r#"{"pagesTotal":1,"txs":[{"txid":"b4fd581b"#));
   }
 }

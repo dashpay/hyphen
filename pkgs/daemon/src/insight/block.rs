@@ -12,6 +12,7 @@ use hyphen_db::query::HyDbQrBlockDetail;
 use hyphen_db::{HyDbHash, HyDbHeight};
 use serde::Serialize;
 
+use super::node::NodeVersion;
 use super::num::{node_double, JsNum};
 use super::pools::{self, PoolInfo};
 use super::{db_err, html_text, js_parse_int, reorganised, InsightError, InsightResult, Reply};
@@ -22,8 +23,6 @@ use crate::utils::{self, HashEndian};
 const RPC_INVALID_PARAMETER: i32 = -8;
 /// The node's error code for an unknown block or transaction.
 const RPC_INVALID_ADDRESS_OR_KEY: i32 = -5;
-/// The node's error code for a parameter of the wrong JSON type.
-const RPC_MISC_ERROR: i32 = -1;
 
 const HASH_HEX_LEN: usize = 64;
 /// Insight treats a short all-digit block argument as a height.
@@ -359,9 +358,9 @@ pub(crate) async fn block_index(
   State(state): State<AppState>,
   Path(arg): Path<String>,
 ) -> InsightResult {
-  let height = js_parse_int(&arg).ok_or_else(|| {
-    InsightError::coded(RPC_MISC_ERROR, "JSON value is not an integer as expected")
-  })?;
+  // Text that is no number reaches the node as JSON `null`.
+  let height = js_parse_int(&arg)
+    .ok_or_else(|| NodeVersion::of(&state).refuses_null_numbers(&[(1, "height")]))?;
   let row = match u32::try_from(height) {
     Ok(height) => by_height(&state, height).await?,
     Err(_) => None,
@@ -507,6 +506,7 @@ pub(crate) mod tests {
   use hyphen_db::query::{HyDbQrBlockDetail, HyDbQrTxDetail, HyDbQrTxIn};
   use hyphen_db::{HyDbHash, HyDbHeight, HyDbTxType};
 
+  use super::super::node::tests::set_node_version;
   use super::super::testing::get;
   use super::{difficulty, reward};
   use crate::rest::hydb_fake::MemDb;
@@ -703,17 +703,40 @@ pub(crate) mod tests {
     let answer = get(early_chain(), "/block-index/100abc").await;
     assert_eq!(answer.body, format!(r#"{{"blockHash":"{BLOCK_100}"}}"#));
 
-    let answer = get(early_chain(), "/block-index/abc").await;
+    // Recorded on mainnet, from a node at 22.0.
+    let state = early_chain();
+    set_node_version(&state, 220_000);
+    let answer = get(state, "/block-index/abc").await;
     assert_eq!(answer.status, StatusCode::BAD_REQUEST);
     assert_eq!(
       answer.body,
       "JSON value is not an integer as expected. Code:-1"
     );
-    for path in ["/block-index/99999999", "/block-index/-1"] {
-      let answer = get(early_chain(), path).await;
-      assert_eq!(answer.status, StatusCode::BAD_REQUEST, "{path}");
-      assert_eq!(answer.body, "Block height out of range. Code:-8", "{path}");
+    // Recorded on both: a height that is a number and names no block.
+    for version in [220_000, 240_000] {
+      for path in ["/block-index/99999999", "/block-index/-1"] {
+        let state = early_chain();
+        set_node_version(&state, version);
+        let answer = get(state, path).await;
+        assert_eq!(answer.status, StatusCode::BAD_REQUEST, "{path}");
+        assert_eq!(answer.body, "Block height out of range. Code:-8", "{path}");
+      }
     }
+  }
+
+  #[tokio::test]
+  async fn block_index_refuses_text_as_a_later_node_refuses_it() {
+    // Recorded on testnet, from a node at 24.0: the node checks the type of
+    // the argument before it runs the call, and has another code for it.
+    let state = early_chain();
+    set_node_version(&state, 240_000);
+    let answer = get(state, "/block-index/abc").await;
+    assert_eq!(answer.status, StatusCode::BAD_REQUEST);
+    assert_eq!(answer.content_type, "text/html; charset=utf-8");
+    assert_eq!(
+      answer.body,
+      "Wrong type passed:\n{\n    \"Position 1 (height)\": \"JSON value of type null is not of expected type number\"\n}. Code:-3"
+    );
   }
 
   #[tokio::test]

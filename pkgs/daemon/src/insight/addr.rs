@@ -1711,6 +1711,7 @@ mod tests {
       block_hash: vec![0x11; 32],
       block_height: Some(tip as i32),
       core_height: Some(tip as i32),
+      signature: Vec::new(),
       raw_chainlock: Vec::new(),
       seen_at: 0,
     });

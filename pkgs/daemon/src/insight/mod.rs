@@ -25,11 +25,13 @@ mod fixed;
 mod gov;
 mod govdata;
 mod message;
+mod node;
 mod nodejson;
 mod nodesort;
 mod num;
 mod pools;
 pub(crate) mod socket;
+mod special;
 mod status;
 mod tx;
 
