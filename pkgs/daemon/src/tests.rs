@@ -39,6 +39,7 @@ pub fn app_state() -> AppState {
       chainlock: false,
     },
     stream_hub: None,
+    insight_socket: None,
     live_state: Arc::new(crate::live::state::LiveState::new()),
     stream_heartbeat_secs: 1,
     node_tip: Arc::new(std::sync::atomic::AtomicI64::new(-1)),

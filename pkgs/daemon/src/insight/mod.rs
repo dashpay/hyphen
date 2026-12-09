@@ -29,6 +29,7 @@ mod nodejson;
 mod nodesort;
 mod num;
 mod pools;
+pub(crate) mod socket;
 mod status;
 mod tx;
 

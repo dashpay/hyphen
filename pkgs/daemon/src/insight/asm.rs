@@ -137,7 +137,7 @@ fn sighash_name(data: &[u8]) -> Option<&'static str> {
 
 /// The node's strict signature-encoding check: `0x30 len 0x02 lenR R 0x02
 /// lenS S hashtype`, with minimal positive integers.
-fn is_strict_der_signature(sig: &[u8]) -> bool {
+pub(crate) fn is_strict_der_signature(sig: &[u8]) -> bool {
   if sig.len() < 9 || sig.len() > 73 {
     return false;
   }

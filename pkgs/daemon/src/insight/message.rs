@@ -156,7 +156,7 @@ fn pick(body: Option<Value>, query: Option<String>) -> Given {
 }
 
 /// `String(value)` for a JSON value.
-fn js_string(value: &Value) -> String {
+pub(super) fn js_string(value: &Value) -> String {
   match value {
     Value::Null => "null".to_owned(),
     Value::Bool(flag) => flag.to_string(),

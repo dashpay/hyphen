@@ -40,6 +40,19 @@ take POST and Insight answers the rest itself; a request body may be up to
 100 kB; and the explorer's security headers are replaced by one that lets
 other sites load the answers, which is what clients of that API do.
 
+Insight's host also serves socket.io, at `/socket.io/` at the root of the
+site, and the Insight UI and other clients load the client script from
+there and listen for transactions and blocks. hyphend serves that endpoint
+too, with `[live] enable_stream = true` (the example configuration has it
+on; without it the path answers `404`). The proxy passes it with these
+rules: every method is let through, because the polling transport sends
+with POST; a websocket handshake is passed on as one; a request body may
+be up to one megabyte; responses are not buffered and a connection may
+stay open for an hour, since a poll is held until there is something to
+send; and other sites may load from it, as with `/insight-api`. The
+requests count against the API's rate limit: a client on a websocket makes
+few, a client on polling one per event it hears.
+
 Two things are not hyphend's: exchange rates and sending a transaction.
 
 Insight's `/insight-api/currency` passes on

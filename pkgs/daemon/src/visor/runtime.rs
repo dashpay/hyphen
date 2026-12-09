@@ -348,6 +348,7 @@ impl ServeRuntime {
         overlays: overlay_capabilities,
         recent_mempool_txs: runtime_options.recent_mempool_txs,
         stream_hub: live_handles.stream_hub.clone(),
+        insight_socket: live_handles.insight_socket.clone(),
         live_state: live_handles.live_state.clone(),
         stream_heartbeat_secs: runtime_options.stream_heartbeat_secs,
         node_tip: ingest.status().network_tip_handle(),

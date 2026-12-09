@@ -465,6 +465,34 @@ pub(crate) fn stream_supervised_task(
   })
 }
 
+/// Inputs needed to construct the worker that feeds the Insight layer's
+/// socket.io endpoint. Each worker subscribes to `events` when it is built.
+#[derive(Clone, Debug)]
+pub(crate) struct InsightSocketWorkerTaskConfig {
+  pub events: broadcast::Sender<ZmqEvent>,
+  pub feed: crate::insight::socket::Feed,
+  pub lifecycle: Arc<Lifecycle>,
+}
+
+fn insight_socket_worker_task(cfg: InsightSocketWorkerTaskConfig) -> WorkerTask<LiveWorker> {
+  let rx = cfg.events.subscribe();
+  lifecycle_worker_task("insight_socket", Arc::clone(&cfg.lifecycle), async move {
+    crate::insight::socket::fanout_loop(rx, cfg.feed, cfg.lifecycle).await;
+    Ok(())
+  })
+}
+
+#[must_use]
+pub(crate) fn insight_socket_supervised_task(
+  cfg: InsightSocketWorkerTaskConfig,
+) -> SupervisedTaskSpec<LiveWorker> {
+  SupervisedTaskSpec::new(
+    "insight socket",
+    insight_socket_worker_task(cfg.clone()),
+    move || Ok(insight_socket_worker_task(cfg.clone())),
+  )
+}
+
 fn mempool_recent_worker_task(cfg: MempoolRecentWorkerTaskConfig) -> WorkerTask<LiveWorker> {
   let rx = cfg.events.subscribe();
   lifecycle_worker_task("mempool_recent", Arc::clone(&cfg.lifecycle), async move {

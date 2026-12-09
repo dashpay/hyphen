@@ -24,6 +24,7 @@ Hyphen serves two public APIs:
 
 - `/api/v1` is Hyphen's own API. Its rules are in the [REST guide](guide-api-rest.md)
 - `/insight-api` reproduces the [Insight API](https://github.com/dashpay/insight-api), so that a client written against Insight keeps working when the host behind it becomes Hyphen
+- `/socket.io/` belongs to the same port: it is the socket.io endpoint of Insight's host, described under [WebSocket Events](#websocket-events)
 
 The compatibility layer is a port of Insight's behaviour, not a design. Where Insight and the REST guide disagree, `/insight-api` follows Insight: coin amounts are doubles, times are Unix seconds, pages are offsets, and errors are plain text. None of that may leak into `/api/v1`.
 
@@ -272,7 +273,71 @@ The container tries up to three addresses for one transaction, starting anywhere
 
 ### WebSocket Events
 
-Insight's host also serves socket.io. Clients join the room `inv` and receive `tx` (`{txid, valueOut, vout: [{address: satoshis}], isRBF, txlock}`), `txlock` (the same for a locked transaction) and `block` (a block hash), and can subscribe to transactions of single addresses. None of this is ported. Hyphen has the same facts on `/api/v1/stream` as server-sent events; a socket.io endpoint that speaks Insight's protocol would be a separate piece of work.
+Insight's host serves socket.io 2 at `/socket.io/`, at the root of the site and not under `/insight-api`. The Insight UI loads the client script from it, connects, subscribes to rooms and is told of transactions and blocks as the node announces them. Hyphen serves the same endpoint, so an unmodified `socket.io-client` 2.x keeps working: **ported**, with the gaps named below.
+
+The reference is socket.io 2.5.0 on engine.io 3.6, which is what `insight.dash.org` ran in December 2026. The code is in `pkgs/daemon/src/insight/socket`. The endpoint is served with `[live] enable_stream = true`, which needs the node's ZMQ topics; without it the path answers `404`.
+
+Where an answer comes from is marked in the tables: **live** was recorded from the live service by an ordinary client; **reference** was taken from the same release of the server library run on a workstation, for requests that were not safe or not worth sending to a production host; **sources** follows from the code of Insight's host and nothing else.
+
+#### The Protocol
+
+| What | Here | From |
+| --- | --- | --- |
+| `GET /socket.io/socket.io.js` and `.map`: the client script and its source map, `ETag: "2.5.0"`, `304` for that tag | The same bytes | live (script), reference (map, headers) |
+| Polling handshake: `97:0{"sid":"<20 characters>","upgrades":["websocket"],"pingInterval":25000,"pingTimeout":20000}2:40` as `text/plain; charset=UTF-8`, with `Access-Control-Allow-Origin: *` and `Set-Cookie: io=<sid>; Path=/; HttpOnly; SameSite=Strict` | Same. The session id is built the same way: twelve random bytes and a three-byte counter | live |
+| A request with an `Origin` gets that origin back with `Access-Control-Allow-Credentials: true` | Same | reference |
+| `POST` of packets answers `ok` as `text/html`; a held `GET` answers with every packet that waits, each behind its length; a ping gets `1:3` | Same | live |
+| A client's close packet releases its waiting poll with `1:6`; the session is then unknown | Same | live, reference |
+| The upgrade to a websocket: `2probe` answered `3probe`, the waiting poll released with a `noop`, then `5` | Same | live |
+| A connection that begins on a websocket: `0{...,"upgrades":[],...}` and `40` as two frames | Same | live |
+| Errors as `400` JSON: `{"code":0,"message":"Transport unknown"}`, `1` `Session ID unknown`, `2` `Bad handshake method`, `3` `Bad request` | Same | reference |
+| Two polls at once end the session (`500` for the second, `1:1` for the first); a body above one megabyte is `413`; a payload that cannot be read is still answered `ok` and ends the session; a socket.io packet that cannot be read closes it through the next poll (`1:61:1`) | Same | reference; the size limit from sources |
+| A session that sends nothing for 45 seconds (interval plus timeout) is ended | Same, checked once a second | sources |
+| A preflight on a session allows `Content-Type`; any other method is a bare `500` | Same | reference |
+| The script (JSONP) form of polling, `&j=<n>`: `___eio[<n>]("<payload>");` | Same | reference |
+| Another namespace is refused: `44/name,"Invalid namespace"` | Same | reference |
+| The `EIO` parameter is not looked at | Same | sources |
+| Binary events | Their attachments are counted, not read: no event here takes bytes | sources |
+
+#### Rooms and Events
+
+A client subscribes with `socket.emit('subscribe', <room>)` and leaves with `unsubscribe`. Room names are compared exactly. A name that is no room does nothing, and nothing is ever acknowledged: the Insight UI asks for an acknowledgement with every emit and for a room `sync` that no longer exists, and gets neither.
+
+| Room | Event | Payload | Compared with |
+| --- | --- | --- | --- |
+| `inv` | `tx` | `{"txid","valueOut","vout":[{"<address>":<duffs>}],"isRBF","txlock":false}`. `vout` lists the outputs that pay an address; `valueOut` counts all of them | live: 24 transactions, each rebuilt from its raw bytes and expected byte for byte. Among them three block rewards, an asset unlock, a script-hash output and mixing transactions of up to nineteen outputs |
+| `inv` | `txlock` | The same with `"txlock":true` | live: 20 of the 24 |
+| `inv` | `block` | The block's hash | live: the frame. The hash is whatever the node announces |
+| `dashd/rawtransaction` | `dashd/rawtransaction` | The transaction as hex | live: 21 of the 24 byte for byte; the three block rewards differ on purpose, see [Known Differences](#known-differences) |
+| `dashd/transactionlock` | `dashd/transactionlock` | The locked transaction as hex | live: twelve, from the one recording that joined the room |
+| `dashd/hashblock` | `dashd/hashblock` | The block's hash | live: the frame |
+| `dashd/addresstxid`, with a list of addresses | `dashd/addresstxid` | `{"address","txid"}`, once per subscribed address a transaction touches | live: one notice, for a block reward that paid one of six subscribed addresses, expected byte for byte. sources: the addresses of inputs, which no recording covers |
+
+- For one transaction a connection hears `tx`, then `dashd/rawtransaction`, then `dashd/addresstxid` for the addresses of its inputs and then of its outputs. A block's reward transaction is announced with every block, just before `block`
+- The addresses of a transaction are read off its scripts as Insight's library reads them, without asking what an input spends: an output's address for the two address scripts, an input's from the key in a signature-and-key script or from the hash of its last push when that push is a script of a known kind
+- Subscribing to `inv` or to an address twice changes nothing. Subscribing twice to one of the three other `dashd/` rooms delivers each event twice, and one `unsubscribe` takes one of them away, because the host's list does not check for a connection that is already in it. Kept, up to sixteen times
+- `unsubscribe` from `dashd/addresstxid` with a list drops those addresses; without one it drops them all. The addresses must come as a list; entries that are no address of the network are skipped
+- A client that leaves the namespace (`41`) loses its subscriptions and can come back (`40`)
+- The node's messages are passed on once, as in the host: the last 5,000 transactions, 5,000 locks and 50 blocks are remembered
+
+#### Remote Calls
+
+The host also answers `socket.emit('message', {method, params}, callback)` with `{result}` or `{error: {message}}`. The live service has this switched on (one read-only call was recorded: `getBestBlockHash`). The methods are the node service's, a second API whose results are its own objects, not the shapes of the HTTP routes.
+
+| Method (parameters) | Here |
+| --- | --- |
+| `getBestBlockHash` (0) | The indexed tip's hash. live: the shape of the answer |
+| `getBestChainLock` (0) | The node's `getbestchainlock` object, or `{"error":{"message":"RPCError: Unable to find any ChainLock"}}` |
+| `getInfo` (0) | `bestBlockHash`, `blocks`, `chain`, `difficulty`, `errors`, `version`, `subVersion`, `protocolVersion`, `timeOffset`, `connections`, `relayFee`, `network`, from the index and the last network refresh |
+| `syncPercentage` (0), `isSynced` (0) | The index against the node's height, as `/sync` reports it. A result JavaScript counts as false is left out, as in the host: `{}` |
+| `estimateFee` (1) | `{"error":{"message":"RPCError: Method not found"}}`, the node's error for a call it dropped, as on `/utils/estimatefee` |
+| `getBlock`, `getRawBlock`, `getBlockHeader`, `getBlockHeaders`, `getBlockOverview`, `getSpentInfo`, `getRawTransaction`, `getTransaction`, `getDetailedTransaction` (1 each), `getBlockHashesByTimestamp`, `getAddressTxids`, `getAddressBalance`, `getAddressUnspentOutputs`, `getAddressUnspentOutputsPaginated`, `getAddressHistory` (2 each) | **Not ported**: `{"error":{"message":"Method Not Found"}}`, the host's answer for a method it does not have |
+| `sendTransaction`, `generateBlock` (1 each) | Never served; the same answer |
+| `getMNList`, `getAddressSummary` (1 each) | No answer, as in the host |
+| Any of the 25 with another number of parameters | `{"error":{"message":"Expected <n> parameter(s)"}}` |
+| Any other name | `{"error":{"message":"Method Not Found"}}` |
+
+Only the first row was recorded live. The error answers are the reference server's running the host's handler; the results of the other served methods follow from the host's sources.
 
 ## Known Differences
 
@@ -313,6 +378,19 @@ These are differences in what a client can observe on the ported routes.
 - **An address with a character outside Latin-1** is always `Checksum mismatch`. Insight's decoder does not refuse such a character; it decodes garbage, which for a string of a few characters can fail the length test first
 - **The body of a GET request is ignored**, and a compressed request body is not unpacked. Insight reads `addrs`, the paging options and the three values of `/messages/verify` from either
 
+On the socket.io endpoint:
+
+- **An event is held until the HTTP routes can answer for it.** Insight asks the node on every request, and the node knows a transaction before it announces it. Here the routes answer from the mempool view and the index, which learn of it a moment later, and of a block up to one ingest poll later. A client that hears `block` and at once asks for `/blocks` or `/block/<hash>`, as the Insight UI does, must find the block. So a block and the transactions announced with it wait for the index to hold the block, for at most 30 seconds; a mempool transaction waits for the mempool view, for at most 3 seconds, when `[live] enable_mempool` is on; a lock never overtakes its transaction. After the wait an event is sent whatever the routes can answer
+- **`block` comes from the node's `sequence` topic**, which names every block the node connects. Insight listens to `hashblock`, which names the new tip. The two are the same but in a reorganisation of several blocks, where Insight announces the last and Hyphen each. Without `sequence` among the subscribed topics there are no `block` events, and a transaction waits two seconds to learn that nobody will say where it belongs
+- **`dashd/rawtransaction` carries the transaction as the node published it.** For a block's reward transaction the live service sends other bytes: the two merkle roots in its payload arrive byte-reversed, and the result does not hash to the id announced in `tx` for the same transaction. All three recorded rewards show it; put back, the bytes hash to the announced id, and for the one that was asked for they equal what `/rawtx` answers. Other special transactions may be affected in the same way and were not recorded
+- **Every transaction the node announces is announced.** Insight sends no `tx` and no `dashd/addresstxid` for a transaction its library cannot read. The id in `dashd/addresstxid` is the transaction's id, as in the one notice that was recorded
+- **`txlock` and `dashd/transactionlock` need `[live] enable_islock`**, like `txlock` on the HTTP routes
+- **Limits the host does not have.** One connection can be subscribed to the same `dashd/` room 16 times and to 50,000 addresses; more is ignored. A connection with more than 4,096 packets or eight megabytes waiting is closed. A handshake past 50,000 open sessions is answered `503`
+- **Input the host does not check is ignored.** An event or a remote call that the host has no answer for gets none here, and the connection stays as it is
+- **Fifteen remote calls are not ported**, as listed under [Remote Calls](#remote-calls). Of the served ones, `getInfo` names the chain `main` or `test` only, and all answer from the index and the last refresh, not from the node at that moment
+- **Responses are not compressed by hyphend.** The reference server compresses a polling answer above one kilobyte when the client accepts it; here that is left to the proxy in front. A response has a `Content-Length` where the reference server sends it in chunks
+- **With `[live] enable_stream` off there is no endpoint.** Insight's host always has one
+
 Not yet compared with the node, because no recorded answer covers them: the names of uncommon script opcodes; `vin[].addr` for an input that spends a pay-to-pubkey output; a trigger on the governance routes (none existed when the answers were recorded; what is served follows from Insight's code); a mempool transaction on the address routes, and one that is a special transaction or spends another mempool transaction's output (the one recorded is a plain payment of mined outputs); two unspent outputs of one address at the same height; the heap sort the node's sort falls back to on input built to defeat it; on `/blocks`, a `limit` that is zero, negative or no number, a bound that does not fit 32 bits, and two blocks of one height; on `/messages/verify`, every refusal but the four that were recorded (the others follow a model of the library that gives the recorded answers); and on `/gobject/check` and `/gobject/deserialize`, what follows from the sources of the node and of Insight's RPC client without a recorded answer: data with a character outside ASCII, white space inside hexadecimal text, the messages `name exceeds 40 characters`, `name cannot be empty`, the two about white space and `<member> field not found` for a member that is missing or of another kind where the JSON library has no complaint of its own, the second in which a proposal runs out, and the corners of the JSON reader beyond those recorded (nesting deeper than 512, a minus sign as the last byte, a surrogate pair above the second plane).
 
 ## How It Is Checked
@@ -338,6 +416,10 @@ The tests in `pkgs/daemon/src/insight` hold answers recorded from the live servi
 - A transaction was recorded on `/tx` and `/rawtx` while it waited in the mempool. The tests rebuild the mempool view's row from the two answers and expect both back byte for byte, with the recorded moment in place of `time`
 - Sending was recorded on both sides at once. Four requests that change nothing were sent to `insight.dash.org` and, through DAPI, to a mainnet evonode in the same minute: no `rawtx`, bytes that are no transaction, a mined transaction with an unspent output, and a mined transaction whose outputs are all spent. The container's tests (`contrib/deploy/broadcast/broadcast.test.js`, run with `node --test`) give it the evonode's recorded answers and expect Insight's recorded bodies. The container was then run against each seed address of mainnet and testnet with a mined transaction. A transaction that is taken was not sent to a live network: that answer, the newer DAPI server's wording and the passing over of a failed address are tested against stand-ins
 
+- The socket.io endpoint was recorded as an ordinary client sees it: the raw polling handshake, a ping, its pong and a close; one connection that upgraded to a websocket and sat in `inv` for four minutes (19 `tx`, 14 `txlock`, 4 `block`); one that stayed on polling in `inv` and the three `dashd/` rooms (15 transactions with their raw bytes and payloads, 12 locks, 2 blocks) and made one remote call; and one that began on a websocket, in `inv`, two `dashd/` rooms and with six addresses subscribed that block rewards had paid before (9 transactions, 8 locks, a block, and one `dashd/addresstxid`). `fixtures/mainnet-socket-inv.json` holds the 24 transactions of the last two. The tests build each `tx` and `txlock` payload from the raw bytes and expect the recorded text; send packets through the hub and expect the recorded frames; and drive the polling transport through the daemon's router, request by request, expecting the recorded statuses, headers and bodies
+- What was not safe to send to a production host was sent to the same release of the server library on a workstation, running the host's own handlers: the error answers, overlapping polls, unreadable payloads and packets, another namespace, the script transport, and remote calls that fail. The tests expect those answers too
+- An unmodified `socket.io-client` 2.5.0 is run against the daemon (`contrib/js/insight-socket-test.js` against the ignored test `serve_for_a_real_client`, which serves the whole router and replays the recording in place of the node). It connects three ways, polling only, a websocket only, and polling upgraded to a websocket, subscribes as the Insight UI does, and checks that it stays connected past a ping interval, hears every event with the recorded payload to the byte, gets its two remote calls acknowledged and nothing else, and hears nothing after `unsubscribe`
+
 What the tests cannot show is that the index rows Hyphen builds from a real chain are the rows the tests assume. That needs a synced instance next to an Insight host and a comparison of the two over a list of paths.
 
 ## Remaining Work
@@ -349,7 +431,7 @@ In the order a drop-in replacement needs it:
 3. **A transaction sent for real through the container**, on testnet, to see the answer of a transaction that is taken on a live network
 4. **The remaining special-transaction objects**, each checked against a recorded answer of its type
 5. **Of governance** `/gobject/submit`: a write to the node for which DAPI has no call
-6. **The socket.io events**, if any client still depends on them
+6. **Of the socket.io endpoint**: the fifteen remote calls that are not ported, each of which needs the node service's own result shape and a recorded answer; a recording of `dashd/addresstxid` for an address that spends, since the one recorded was paid; and the Insight UI itself run against a synced instance behind the deployment's nginx
 7. **A read of blocks by time.** `/blocks` finds its window on height and reads two days of block rows for one day. A read on `idx_blocks_time` in `hyphen-db`, ordered as the node orders its timestamp index, would do it in one query and remove the row limit and the assumption about block times under [Known Differences](#known-differences). The coinbase script on the block row would save the two reads per block for `poolInfo`
 8. **`spentHeight` in one read.** `hyphen-db` knows the spend height of an output; carrying it on the output row would save a lookup per spent output
 9. **A message digest from the primitives library.** `/messages/verify` hashes the signed message with the hash library the primitives crates are built on, because they keep their own function for it private. Once they export it, the daemon's direct dependency on `bitcoin_hashes` can go
