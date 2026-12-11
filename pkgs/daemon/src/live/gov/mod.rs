@@ -12,4 +12,8 @@ mod state;
 pub(crate) mod zmq;
 
 pub use rpc::refresh_loop;
+/// How the refresh turns one of the node's objects into a live row, for
+/// tests elsewhere that start from the node's recorded answers.
+#[cfg(test)]
+pub(crate) use state::build_object_row;
 pub use zmq::refresh_from_zmq_loop;

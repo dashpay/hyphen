@@ -14,7 +14,7 @@ use tokio::sync::broadcast;
 
 use crate::error::{DaemonError, RestErrorKind};
 use crate::lifecycle::Lifecycle;
-use crate::live::state::{GovObject, GovVote, LiveState};
+use crate::live::state::{GovObject, GovVote, GovernanceSummary, LiveState};
 use crate::live::stream::{LiveEvent, StreamHub};
 use crate::live::warn;
 use crate::policy::api::API_REFRESH_WARN_INTERVAL_SECS;
@@ -36,6 +36,25 @@ pub async fn refresh_once(
     publish_snapshot_events(stream_hub, &object_rows, &vote_rows);
   }
   live_state.replace_governance(object_rows, vote_rows);
+  refresh_summary_once(live_state, rpc, now).await
+}
+
+/// Refresh what the node reports about governance as a whole. It runs after
+/// the proposals are in place, so a failure here leaves them current.
+async fn refresh_summary_once(
+  live_state: &LiveState,
+  rpc: &CoreRpcClient,
+  updated_at: i64,
+) -> Result<(), DaemonError> {
+  let info = rpc.get_governance_info().await?;
+  let count = rpc.get_governance_count().await?;
+  let triggers = rpc.list_governance_triggers().await?;
+  live_state.set_governance_summary(GovernanceSummary {
+    info,
+    count,
+    triggers,
+    updated_at,
+  });
   Ok(())
 }
 
@@ -157,7 +176,7 @@ async fn fetch_all_vote_rows(
   Ok(vote_rows)
 }
 
-fn build_object_row(
+pub(crate) fn build_object_row(
   hash_hex: &str,
   value: &Value,
   updated_at: i64,

@@ -1,0 +1,466 @@
+//
+// Copyright (c) 2026-present, The Dash Core developers
+// SPDX-License-Identifier: MIT
+// See the accompanying file LICENSE or https://opensource.org/license/MIT
+//
+
+//! Insight's status routes: `/status`, `/sync`, `/peer` and `/version`.
+
+use axum::extract::{RawQuery, State};
+use serde::Serialize;
+use serde_json::Value;
+
+use super::num::JsNum;
+use super::{block, db_err, query_param, InsightError, InsightResult, Reply, INSIGHT_VERSION};
+use crate::rest::AppState;
+use crate::utils::{self, HashEndian};
+
+/// The node reports this when it has no ChainLock to show.
+const RPC_INTERNAL_ERROR: i32 = -32603;
+/// A ChainLock message ends with a 96-byte BLS signature.
+const CHAINLOCK_SIG_LEN: usize = 96;
+
+#[derive(Debug, Serialize)]
+struct InfoEnvelope {
+  info: Info,
+}
+
+/// The fields of Insight's `getInfo`, in its order. Insight also names
+/// `proxy` and `testnet`, but never has a value for them, so they never
+/// appear in its JSON.
+#[derive(Debug, Serialize)]
+struct Info {
+  version: NodeValue,
+  insightversion: &'static str,
+  protocolversion: NodeValue,
+  blocks: u32,
+  timeoffset: NodeValue,
+  connections: NodeValue,
+  difficulty: JsNum,
+  relayfee: NodeValue,
+  errors: Value,
+  network: &'static str,
+}
+
+#[derive(Debug, Serialize)]
+struct Difficulty {
+  difficulty: JsNum,
+}
+
+#[derive(Debug, Serialize)]
+struct LastBlockHash {
+  #[serde(rename = "syncTipHash")]
+  sync_tip_hash: String,
+  lastblockhash: String,
+}
+
+#[derive(Debug, Serialize)]
+struct BestBlockHash {
+  bestblockhash: String,
+}
+
+#[derive(Debug, Serialize)]
+struct BestChainLockEnvelope {
+  bestchainlock: BestChainLock,
+}
+
+#[derive(Debug, Serialize)]
+struct BestChainLock {
+  blockhash: String,
+  height: i32,
+  signature: String,
+  known_block: bool,
+}
+
+#[derive(Debug, Serialize)]
+struct Sync {
+  status: &'static str,
+  #[serde(rename = "blockChainHeight")]
+  block_chain_height: u32,
+  #[serde(rename = "syncPercentage")]
+  sync_percentage: JsNum,
+  height: u32,
+  error: Option<String>,
+  #[serde(rename = "type")]
+  kind: &'static str,
+}
+
+#[derive(Debug, Serialize)]
+struct Peer {
+  connected: bool,
+  host: &'static str,
+  port: Option<u16>,
+}
+
+#[derive(Debug, Serialize)]
+struct Version {
+  version: &'static str,
+}
+
+/// The indexed tip: its height, its hash in display order, and its `bits`.
+struct Tip {
+  height: u32,
+  hash: String,
+  bits: u32,
+}
+
+async fn tip(state: &AppState) -> Result<Tip, InsightError> {
+  let hydb = state.hydb()?;
+  let tip = hydb
+    .status()
+    .tip()
+    .await
+    .map_err(|e| db_err(e, "insight status tip"))?
+    .ok_or_else(|| InsightError::unavailable("Server not yet ready"))?;
+  let row = hydb
+    .blocks()
+    .by_height(tip.height)
+    .await
+    .map_err(|e| db_err(e, "insight status tip block"))?
+    .ok_or_else(|| InsightError::unavailable("Server not yet ready"))?;
+  Ok(Tip {
+    height: tip.height.get(),
+    hash: utils::view_hex(tip.hash.as_bytes(), HashEndian::Ser),
+    bits: row.bits as u32,
+  })
+}
+
+/// `GET /status[?q=...]`.
+///
+/// # Errors
+///
+/// `503` while the index has no tip or the node's network information has
+/// not been read yet; `400` with the node's message when there is no
+/// ChainLock to report.
+pub(crate) async fn show(
+  State(state): State<AppState>,
+  RawQuery(query): RawQuery,
+) -> InsightResult {
+  let option = query_param(query.as_deref(), "q");
+  match option.as_deref() {
+    Some("getDifficulty") => {
+      let tip = tip(&state).await?;
+      Reply::ok(&Difficulty {
+        difficulty: JsNum(block::difficulty(tip.bits)),
+      })
+    }
+    Some("getLastBlockHash") => {
+      let tip = tip(&state).await?;
+      Reply::ok(&LastBlockHash {
+        sync_tip_hash: tip.hash.clone(),
+        lastblockhash: tip.hash,
+      })
+    }
+    Some("getBestBlockHash") => {
+      let tip = tip(&state).await?;
+      Reply::ok(&BestBlockHash {
+        bestblockhash: tip.hash,
+      })
+    }
+    Some("getBestChainLock") => best_chainlock(&state).await,
+    _ => info(&state).await,
+  }
+}
+
+async fn info(state: &AppState) -> InsightResult {
+  let tip = tip(state).await?;
+  let snapshot = state
+    .live_state
+    .network()
+    .ok_or_else(|| InsightError::unavailable("Network information is not available yet"))?;
+  let node = &snapshot.payload["networkInfo"];
+  Reply::ok(&InfoEnvelope {
+    info: Info {
+      version: js_value(&node["version"]),
+      insightversion: INSIGHT_VERSION,
+      protocolversion: js_value(&node["protocolversion"]),
+      blocks: tip.height,
+      timeoffset: js_value(&node["timeoffset"]),
+      connections: js_value(&node["connections"]),
+      difficulty: JsNum(block::difficulty(tip.bits)),
+      relayfee: js_value(&node["relayfee"]),
+      errors: node["warnings"].clone(),
+      network: network_name(state),
+    },
+  })
+}
+
+/// A value copied from the node's JSON. A number is printed the way
+/// JavaScript would print it after parsing; anything else is passed on.
+#[derive(Debug)]
+struct NodeValue(Value);
+
+impl Serialize for NodeValue {
+  fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+    match self.0.as_f64() {
+      Some(number) => JsNum(number).serialize(serializer),
+      None => self.0.serialize(serializer),
+    }
+  }
+}
+
+fn js_value(value: &Value) -> NodeValue {
+  NodeValue(value.clone())
+}
+
+/// Insight names the network after its address format: `livenet` for
+/// mainnet addresses, `testnet` for everything else.
+fn network_name(state: &AppState) -> &'static str {
+  const MAINNET_P2PKH_VERSION: u8 = 76;
+  if state.p2pkh_version == MAINNET_P2PKH_VERSION {
+    "livenet"
+  } else {
+    "testnet"
+  }
+}
+
+async fn best_chainlock(state: &AppState) -> InsightResult {
+  let no_chainlock = || InsightError::coded(RPC_INTERNAL_ERROR, "Unable to find any ChainLock");
+  let snapshot = state.live_state.chainlock().ok_or_else(no_chainlock)?;
+  let height = snapshot.block_height.ok_or_else(no_chainlock)?;
+  let raw = &snapshot.raw_chainlock;
+  let signature = raw
+    .len()
+    .checked_sub(CHAINLOCK_SIG_LEN)
+    .and_then(|start| raw.get(start..))
+    .ok_or_else(no_chainlock)?;
+  // The snapshot keeps the hash in display order, as the node printed it.
+  let block_hash = utils::view_hex(&snapshot.block_hash, HashEndian::View);
+  let ser_hash = utils::ser_endian(&snapshot.block_hash, HashEndian::View);
+  let known_block = match hyphen_db::HyDbHash::from_slice(&ser_hash) {
+    Ok(hash) => state
+      .hydb()?
+      .blocks()
+      .height_for_hash(hash)
+      .await
+      .map_err(|e| db_err(e, "insight chainlock block"))?
+      .is_some(),
+    Err(_) => false,
+  };
+  Reply::ok(&BestChainLockEnvelope {
+    bestchainlock: BestChainLock {
+      blockhash: block_hash,
+      height,
+      signature: hex::encode(signature),
+      known_block,
+    },
+  })
+}
+
+/// `GET /sync`.
+///
+/// # Errors
+///
+/// `503` when the index tip cannot be read.
+pub(crate) async fn sync(State(state): State<AppState>) -> InsightResult {
+  let height = state
+    .hydb()?
+    .status()
+    .tip()
+    .await
+    .map_err(|e| db_err(e, "insight sync tip"))?
+    .map(|tip| tip.height.get());
+  let node_tip = state.node_tip.load(std::sync::atomic::Ordering::Relaxed);
+  let percentage = sync_percentage(height, node_tip);
+  Reply::ok(&Sync {
+    status: if percentage >= 100.0 {
+      "finished"
+    } else {
+      "syncing"
+    },
+    block_chain_height: height.unwrap_or(0),
+    sync_percentage: JsNum(percentage),
+    height: height.unwrap_or(0),
+    error: None,
+    kind: "bitcore node",
+  })
+}
+
+/// How far the index is, in whole percent of the node's height. With the
+/// node's height unknown, an index that has a tip counts as complete.
+fn sync_percentage(height: Option<u32>, node_tip: i64) -> f64 {
+  let Some(height) = height else {
+    return 0.0;
+  };
+  if node_tip <= i64::from(height) {
+    return 100.0;
+  }
+  // Heights count from zero, so compare block counts.
+  let done = f64::from(height) + 1.0;
+  let total = node_tip as f64 + 1.0;
+  (done / total * 100.0).round()
+}
+
+/// `GET /peer`. Insight answers with fixed values.
+///
+/// # Errors
+///
+/// None in practice; the signature matches the other handlers.
+pub(crate) async fn peer() -> InsightResult {
+  Reply::ok(&Peer {
+    connected: true,
+    host: "127.0.0.1",
+    port: None,
+  })
+}
+
+/// `GET /version`.
+///
+/// # Errors
+///
+/// None in practice; the signature matches the other handlers.
+pub(crate) async fn version() -> InsightResult {
+  Reply::ok(&Version {
+    version: INSIGHT_VERSION,
+  })
+}
+
+#[cfg(test)]
+mod tests {
+  use axum::http::StatusCode;
+  use serde_json::json;
+
+  use super::super::block::tests::{block_row, GENESIS_HASH, TIP_BITS, TIP_HASH, TIP_HEIGHT};
+  use super::super::testing::get;
+  use super::sync_percentage;
+  use crate::live::state::{ChainLockSnapshot, NetworkSnapshot};
+  use crate::rest::AppState;
+
+  /// A state whose index tip is the mainnet block the live samples were
+  /// taken at, with the node's network information as the node reported it.
+  fn state() -> AppState {
+    let mut state = crate::tests::app_state();
+    state.hydb = crate::rest::hydb_fake::MemDb::new()
+      .with_block(block_row(TIP_HEIGHT, TIP_HASH, GENESIS_HASH, TIP_BITS))
+      .with_tip(TIP_HEIGHT, super::super::block::tests::ser_hash(TIP_HASH))
+      .into_hydb();
+    state.live_state.set_network(NetworkSnapshot {
+      payload: json!({
+        "networkInfo": {
+          "version": 220000,
+          "protocolversion": 70235,
+          "timeoffset": 0,
+          "connections": 11,
+          "relayfee": 0.00001,
+          "warnings": "Unknown new rules activated (versionbit 13)",
+        },
+        "peerInfo": [],
+        "peerCount": 0,
+      }),
+      updated_at: 0,
+    });
+    state
+  }
+
+  // Expected bodies are the live service's answers at that tip, byte for
+  // byte.
+
+  #[tokio::test]
+  async fn status_is_get_info_by_default_and_for_unknown_options() {
+    let expected = r#"{"info":{"version":220000,"insightversion":"4.0.8","protocolversion":70235,"blocks":2585061,"timeoffset":0,"connections":11,"difficulty":149724978.2933936,"relayfee":0.00001,"errors":"Unknown new rules activated (versionbit 13)","network":"livenet"}}"#;
+    for path in ["/status", "/status?q=getInfo", "/status?q=nope"] {
+      let answer = get(state(), path).await;
+      assert_eq!(answer.status, StatusCode::OK, "{path}");
+      assert_eq!(answer.content_type, "application/json; charset=utf-8");
+      assert_eq!(answer.body, expected, "{path}");
+    }
+  }
+
+  #[tokio::test]
+  async fn status_options_answer_one_fact_each() {
+    let answer = get(state(), "/status?q=getDifficulty").await;
+    assert_eq!(answer.body, r#"{"difficulty":149724978.2933936}"#);
+
+    let answer = get(state(), "/status?q=getLastBlockHash").await;
+    assert_eq!(
+      answer.body,
+      r#"{"syncTipHash":"0000000000000001f9e549ab8c569295404b4f712d772db809d1a8cfdf669a55","lastblockhash":"0000000000000001f9e549ab8c569295404b4f712d772db809d1a8cfdf669a55"}"#
+    );
+
+    let answer = get(state(), "/status?q=getBestBlockHash").await;
+    assert_eq!(
+      answer.body,
+      r#"{"bestblockhash":"0000000000000001f9e549ab8c569295404b4f712d772db809d1a8cfdf669a55"}"#
+    );
+  }
+
+  #[tokio::test]
+  async fn best_chainlock_reads_the_live_snapshot() {
+    let signature = "a846d452c191865c68b5d646e7c32e7f96a6603a2713ad8d5609b1a87e18c3bf1f27951a87d0d0751d07972a167911b6054ab1ac268cf8d6d52b1db995a857e72ea71ae3fad921ffdba35a5d831796f25433c3ef29308fb5e3e11a6538e1ad30";
+    let state = state();
+    // A ChainLock message: height, block hash, signature.
+    let mut raw = TIP_HEIGHT.to_le_bytes().to_vec();
+    raw.extend_from_slice(&super::super::block::tests::ser_hash(TIP_HASH));
+    raw.extend_from_slice(&hex::decode(signature).expect("signature hex"));
+    state.live_state.set_chainlock(ChainLockSnapshot {
+      block_hash: hex::decode(TIP_HASH).expect("hash hex"),
+      block_height: Some(TIP_HEIGHT as i32),
+      core_height: Some(TIP_HEIGHT as i32),
+      raw_chainlock: raw,
+      seen_at: 0,
+    });
+    let answer = get(state, "/status?q=getBestChainLock").await;
+    assert_eq!(
+      answer.body,
+      format!(
+        r#"{{"bestchainlock":{{"blockhash":"{TIP_HASH}","height":2585061,"signature":"{signature}","known_block":true}}}}"#
+      )
+    );
+  }
+
+  #[tokio::test]
+  async fn best_chainlock_without_one_is_the_nodes_error() {
+    let answer = get(state(), "/status?q=getBestChainLock").await;
+    assert_eq!(answer.status, StatusCode::BAD_REQUEST);
+    assert_eq!(answer.content_type, "text/html; charset=utf-8");
+    assert_eq!(answer.body, "Unable to find any ChainLock. Code:-32603");
+  }
+
+  #[tokio::test]
+  async fn a_small_relay_fee_keeps_its_javascript_spelling() {
+    let state = state();
+    state.live_state.set_network(NetworkSnapshot {
+      payload: json!({ "networkInfo": { "version": 220000, "relayfee": 0.00000546 } }),
+      updated_at: 0,
+    });
+    let answer = get(state, "/status").await;
+    assert!(
+      answer.body.contains(r#""relayfee":0.00000546,"#),
+      "{}",
+      answer.body
+    );
+  }
+
+  #[tokio::test]
+  async fn status_needs_the_nodes_network_information() {
+    let mut state = state();
+    state.live_state = std::sync::Arc::new(crate::live::state::LiveState::new());
+    let answer = get(state, "/status").await;
+    assert_eq!(answer.status, StatusCode::SERVICE_UNAVAILABLE);
+  }
+
+  #[tokio::test]
+  async fn sync_peer_and_version_match_the_live_service() {
+    let answer = get(state(), "/sync").await;
+    assert_eq!(
+      answer.body,
+      r#"{"status":"finished","blockChainHeight":2585061,"syncPercentage":100,"height":2585061,"error":null,"type":"bitcore node"}"#
+    );
+    let answer = get(state(), "/peer").await;
+    assert_eq!(
+      answer.body,
+      r#"{"connected":true,"host":"127.0.0.1","port":null}"#
+    );
+    let answer = get(state(), "/version").await;
+    assert_eq!(answer.body, r#"{"version":"4.0.8"}"#);
+  }
+
+  #[test]
+  fn sync_percentage_compares_the_index_with_the_node() {
+    assert_eq!(sync_percentage(None, -1), 0.0);
+    assert_eq!(sync_percentage(Some(10), -1), 100.0);
+    assert_eq!(sync_percentage(Some(10), 10), 100.0);
+    assert_eq!(sync_percentage(Some(499), 999), 50.0);
+    assert_eq!(sync_percentage(Some(0), 2_000_000), 0.0);
+  }
+}

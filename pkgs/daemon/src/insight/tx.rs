@@ -1,0 +1,1083 @@
+//
+// Copyright (c) 2026-present, The Dash Core developers
+// SPDX-License-Identifier: MIT
+// See the accompanying file LICENSE or https://opensource.org/license/MIT
+//
+
+//! Insight's transaction routes: `/tx`, `/rawtx` and `/txs`.
+
+use std::collections::HashMap;
+
+use axum::extract::{Path, RawQuery, State};
+use dash_types::codec::BaseCodec;
+use dash_types::Hashable;
+use hyphen_db::query::{HyDbQrTxDetail, HyDbQrTxIn, HyDbQrTxOut, HYDB_TX_IO_CAP};
+use hyphen_db::{HyDbHash, HyDbHeight, HyDbTxType};
+use serde::Serialize;
+use serde_json::Value;
+
+use super::asm;
+use super::num::{coins_fixed8, JsNum};
+use super::{
+  block, db_err, html_text, js_parse_int, query_param, reorganised, InsightError, InsightResult,
+  Reply,
+};
+use crate::rest::AppState;
+use crate::utils::{self, HashEndian};
+
+/// The node's error code for a bad parameter.
+const RPC_INVALID_PARAMETER: i32 = -8;
+const HASH_HEX_LEN: usize = 64;
+/// Insight pages `/txs` ten transactions at a time.
+const PAGE_LENGTH: usize = 10;
+/// Special transactions have this version and a non-zero type.
+const SPECIAL_TX_VERSION: i32 = 3;
+
+#[derive(Debug, Serialize)]
+struct TxBody {
+  txid: String,
+  version: i32,
+  #[serde(rename = "type", skip_serializing_if = "Option::is_none")]
+  kind: Option<u16>,
+  locktime: i64,
+  #[serde(rename = "extraPayloadSize", skip_serializing_if = "Option::is_none")]
+  extra_payload_size: Option<usize>,
+  #[serde(rename = "extraPayload", skip_serializing_if = "Option::is_none")]
+  extra_payload: Option<String>,
+  vin: Vec<Vin>,
+  vout: Vec<Vout>,
+  blockhash: String,
+  blockheight: u32,
+  confirmations: i64,
+  time: i64,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  blocktime: Option<i64>,
+  #[serde(rename = "isCoinBase", skip_serializing_if = "Option::is_none")]
+  is_coinbase: Option<bool>,
+  #[serde(rename = "valueOut")]
+  value_out: JsNum,
+  size: i32,
+  #[serde(rename = "valueIn", skip_serializing_if = "Option::is_none")]
+  value_in: Option<JsNum>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  fees: Option<JsNum>,
+  txlock: bool,
+  #[serde(rename = "cbTx", skip_serializing_if = "Option::is_none")]
+  cb_tx: Option<CbTx>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(untagged)]
+enum Vin {
+  Coinbase {
+    coinbase: String,
+    sequence: i64,
+    n: i32,
+  },
+  Spend {
+    txid: Option<String>,
+    vout: Option<u32>,
+    sequence: i64,
+    n: i32,
+    #[serde(rename = "scriptSig")]
+    script_sig: ScriptSig,
+    addr: Option<String>,
+    #[serde(rename = "valueSat")]
+    value_sat: Option<i64>,
+    value: JsNum,
+    #[serde(rename = "doubleSpentTxID")]
+    double_spent_txid: Option<String>,
+  },
+}
+
+#[derive(Debug, Serialize)]
+struct ScriptSig {
+  hex: String,
+  asm: String,
+}
+
+#[derive(Debug, Serialize)]
+struct Vout {
+  value: String,
+  n: i32,
+  #[serde(rename = "scriptPubKey")]
+  script_pub_key: ScriptPubKey,
+  #[serde(rename = "spentTxId")]
+  spent_txid: Option<String>,
+  #[serde(rename = "spentIndex")]
+  spent_index: Option<u32>,
+  #[serde(rename = "spentHeight")]
+  spent_height: Option<u32>,
+}
+
+#[derive(Debug, Serialize)]
+struct ScriptPubKey {
+  hex: String,
+  asm: String,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  addresses: Option<[String; 1]>,
+  #[serde(rename = "type", skip_serializing_if = "Option::is_none")]
+  kind: Option<&'static str>,
+}
+
+/// The coinbase payload as the node's verbose transaction JSON prints it.
+#[derive(Debug, Serialize)]
+struct CbTx {
+  version: Value,
+  height: Value,
+  #[serde(rename = "merkleRootMNList")]
+  merkle_root_mn_list: String,
+  #[serde(rename = "merkleRootQuorums", skip_serializing_if = "Option::is_none")]
+  merkle_root_quorums: Option<String>,
+  #[serde(rename = "bestCLHeightDiff", skip_serializing_if = "Option::is_none")]
+  best_cl_height_diff: Option<Value>,
+  #[serde(rename = "bestCLSignature", skip_serializing_if = "Option::is_none")]
+  best_cl_signature: Option<String>,
+  #[serde(rename = "creditPoolBalance", skip_serializing_if = "Option::is_none")]
+  credit_pool_balance: Option<JsNum>,
+}
+
+#[derive(Debug, Serialize)]
+struct RawTxBody {
+  rawtx: String,
+}
+
+#[derive(Debug, Serialize)]
+struct TxPageBody {
+  #[serde(rename = "pagesTotal")]
+  pages_total: usize,
+  txs: Vec<TxBody>,
+}
+
+/// What a special transaction adds to its JSON.
+struct Special {
+  kind: u16,
+  extra_payload: Vec<u8>,
+  cb_tx: Option<CbTx>,
+}
+
+/// The block a transaction is in, as far as its JSON needs it.
+struct BlockRef {
+  hash: String,
+  time: i64,
+  decoded: Option<dash_primitives::Block>,
+}
+
+/// Per-request lookups shared by every transaction of one answer, so a page
+/// of transactions from one block reads that block once.
+struct Context<'a> {
+  state: &'a AppState,
+  tip: u32,
+  chainlock_height: Option<i64>,
+  blocks: HashMap<u32, BlockRef>,
+  spend_heights: HashMap<[u8; 32], Option<u32>>,
+}
+
+impl<'a> Context<'a> {
+  async fn new(state: &'a AppState) -> Result<Self, InsightError> {
+    let tip = state
+      .hydb()?
+      .status()
+      .tip()
+      .await
+      .map_err(|e| db_err(e, "insight tip"))?
+      .map(|tip| tip.height.get())
+      .ok_or_else(|| InsightError::unavailable("Server not yet ready"))?;
+    let chainlock_height = locked_height(state).await?;
+    Ok(Self {
+      state,
+      tip,
+      chainlock_height,
+      blocks: HashMap::new(),
+      spend_heights: HashMap::new(),
+    })
+  }
+
+  async fn block(&mut self, height: u32) -> Result<&mut BlockRef, InsightError> {
+    if !self.blocks.contains_key(&height) {
+      let row = self
+        .state
+        .hydb()?
+        .blocks()
+        .by_height(HyDbHeight::new(height))
+        .await
+        .map_err(|e| db_err(e, "insight transaction block"))?
+        .ok_or_else(|| InsightError::unavailable("Block of transaction is not indexed"))?;
+      self.blocks.insert(
+        height,
+        BlockRef {
+          hash: utils::view_hex(row.hash.as_bytes(), HashEndian::Ser),
+          time: row.time,
+          decoded: None,
+        },
+      );
+    }
+    self
+      .blocks
+      .get_mut(&height)
+      .ok_or_else(|| InsightError::unavailable("Block of transaction is not indexed"))
+  }
+
+  /// The serialized transaction `txid`, read from the stored raw block at
+  /// the height and position its index row gives.
+  ///
+  /// The row and the block are separate reads. If a reorganisation put
+  /// another block at that height in between, the transaction found there is
+  /// a different one, and the request fails rather than answer with it.
+  async fn raw_tx(
+    &mut self,
+    txid: &HyDbHash,
+    height: u32,
+    block_pos: i32,
+  ) -> Result<&dash_primitives::Transaction, InsightError> {
+    let state = self.state;
+    let block = self.block(height).await?;
+    if block.decoded.is_none() {
+      let hash = block::parse_hash(&block.hash)
+        .ok_or_else(|| InsightError::unavailable("Block hash is not readable"))?;
+      let raw = state
+        .hydb()?
+        .blocks()
+        .raw_bytes(hash)
+        .await
+        .map_err(|e| db_err(e, "insight raw block"))?
+        .ok_or_else(|| InsightError::unavailable("Raw block is not stored"))?;
+      let decoded: dash_primitives::Block = crate::consensus::decode(&raw).map_err(|e| {
+        tracing::error!(detail = %e, height, "decode stored block");
+        InsightError::unavailable("Stored block is not readable")
+      })?;
+      block.decoded = Some(decoded);
+    }
+    block
+      .decoded
+      .as_ref()
+      .and_then(|decoded| decoded.transactions().get(block_pos.max(0) as usize))
+      .filter(|tx| tx.hash().as_bytes() == txid.as_bytes())
+      .ok_or_else(reorganised)
+  }
+
+  async fn special(&mut self, detail: &HyDbQrTxDetail) -> Result<Special, InsightError> {
+    let (p2pkh, p2sh) = (self.state.p2pkh_version, self.state.p2sh_version);
+    let tx = self
+      .raw_tx(&detail.txid, detail.block_height.get(), detail.block_pos)
+      .await?;
+    let kind = ((tx.raw_version() >> 16) & 0xffff) as u16;
+    let cb_tx = match tx.decode_payload() {
+      Some(Ok(payload @ dash_primitives::SpecialPayload::CoinbaseCommitment(_))) => {
+        let (_, stored) = crate::tx::payload_for_storage(&payload, &[], p2pkh, p2sh);
+        cb_tx(&stored)
+      }
+      _ => None,
+    };
+    Ok(Special {
+      kind,
+      extra_payload: tx.extra_payload().clone(),
+      cb_tx,
+    })
+  }
+
+  /// The height of the block that holds the transaction spending an output.
+  async fn spend_height(&mut self, spender: &HyDbHash) -> Result<Option<u32>, InsightError> {
+    if let Some(known) = self.spend_heights.get(spender.as_bytes()) {
+      return Ok(*known);
+    }
+    let height = self
+      .state
+      .hydb()?
+      .txs()
+      .get(*spender)
+      .await
+      .map_err(|e| db_err(e, "insight spending transaction"))?
+      .map(|tx| tx.block_height.get());
+    self.spend_heights.insert(*spender.as_bytes(), height);
+    Ok(height)
+  }
+
+  async fn transform(&mut self, detail: &HyDbQrTxDetail) -> Result<TxBody, InsightError> {
+    let height = detail.block_height.get();
+    let (block_hash, block_time) = {
+      let block = self.block(height).await?;
+      (block.hash.clone(), block.time)
+    };
+    // The stored version may be the whole wire field; Insight shows the low
+    // sixteen bits.
+    let version = i32::from(detail.version as i16);
+    let special = if version == SPECIAL_TX_VERSION && detail.tx_type != HyDbTxType::Normal {
+      Some(self.special(detail).await?)
+    } else {
+      None
+    };
+
+    let is_coinbase = detail.inputs.first().is_some_and(|input| input.coinbase);
+    let vin = if is_coinbase {
+      detail
+        .inputs
+        .first()
+        .map(|input| Vin::Coinbase {
+          coinbase: hex::encode(&input.script_sig),
+          sequence: input.sequence,
+          n: 0,
+        })
+        .into_iter()
+        .collect()
+    } else {
+      detail.inputs.iter().map(spend_input).collect()
+    };
+
+    let mut vout = Vec::with_capacity(detail.outputs.len());
+    for output in &detail.outputs {
+      let spent_height = match &output.spent_by {
+        Some(spender) => self.spend_height(&spender.txid).await?,
+        None => None,
+      };
+      vout.push(output_body(output, spent_height));
+    }
+
+    let value_out: i64 = detail.outputs.iter().map(|output| output.value).sum();
+    let value_in: i64 = detail
+      .inputs
+      .iter()
+      .filter_map(|input| input.prev_value)
+      .sum();
+    let confirmations = i64::from(self.tip) - i64::from(height) + 1;
+    let txid_bytes = *detail.txid.as_bytes();
+    let chainlocked = self
+      .chainlock_height
+      .is_some_and(|locked| i64::from(height) <= locked);
+    let (kind, extra_payload_size, extra_payload, cb_tx) = match special {
+      Some(special) => (
+        (special.kind != 0).then_some(special.kind),
+        (!special.extra_payload.is_empty()).then_some(special.extra_payload.len()),
+        (!special.extra_payload.is_empty()).then(|| hex::encode(&special.extra_payload)),
+        special.cb_tx,
+      ),
+      None => (None, None, None, None),
+    };
+
+    Ok(TxBody {
+      txid: utils::view_hex(&txid_bytes, HashEndian::Ser),
+      version,
+      kind,
+      locktime: detail.lock_time,
+      extra_payload_size,
+      extra_payload,
+      vin,
+      vout,
+      blockhash: block_hash,
+      blockheight: height,
+      confirmations,
+      time: block_time,
+      blocktime: (confirmations != 0).then_some(block_time),
+      is_coinbase: is_coinbase.then_some(true),
+      value_out: JsNum::coins(value_out),
+      size: detail.size,
+      value_in: (!is_coinbase).then(|| JsNum::coins(value_in)),
+      fees: (!is_coinbase).then(|| JsNum::coins(value_in - value_out)),
+      txlock: chainlocked || self.state.live_state.has_islock(&txid_bytes),
+      cb_tx,
+    })
+  }
+}
+
+/// The height up to which the indexed chain is covered by the best ChainLock
+/// the daemon knows, if any.
+///
+/// The lock names a block by hash. It covers the indexed chain only when the
+/// index holds that block at that height, or has not reached that height
+/// yet. An index that holds a different block there is on a branch the lock
+/// does not cover, and nothing on it is reported as locked.
+async fn locked_height(state: &AppState) -> Result<Option<i64>, InsightError> {
+  let Some(snapshot) = state.live_state.chainlock() else {
+    return Ok(None);
+  };
+  let Some(height) = snapshot.block_height.and_then(|h| u32::try_from(h).ok()) else {
+    return Ok(None);
+  };
+  // The snapshot keeps the hash in display order, as the node printed it.
+  let locked = utils::ser_endian(&snapshot.block_hash, HashEndian::View);
+  let indexed = state
+    .hydb()?
+    .blocks()
+    .hash_for_height(HyDbHeight::new(height))
+    .await
+    .map_err(|e| db_err(e, "insight chainlock block"))?;
+  Ok(match indexed {
+    Some(hash) if hash.as_bytes().as_slice() != locked.as_slice() => None,
+    _ => Some(i64::from(height)),
+  })
+}
+
+fn spend_input(input: &HyDbQrTxIn) -> Vin {
+  Vin::Spend {
+    txid: input
+      .prev_outpoint
+      .as_ref()
+      .map(|outpoint| utils::view_hex(outpoint.txid.as_bytes(), HashEndian::Ser)),
+    vout: input.prev_outpoint.as_ref().map(|outpoint| outpoint.vout),
+    sequence: input.sequence,
+    n: input.vin_index,
+    script_sig: ScriptSig {
+      hex: hex::encode(&input.script_sig),
+      asm: asm::script_sig_asm(&input.script_sig),
+    },
+    addr: input.prev_address.as_ref().map(|address| address.0.clone()),
+    value_sat: input.prev_value,
+    // JavaScript divides a missing amount as zero.
+    value: JsNum::coins(input.prev_value.unwrap_or(0)),
+    double_spent_txid: None,
+  }
+}
+
+fn output_body(output: &HyDbQrTxOut, spent_height: Option<u32>) -> Vout {
+  // The node names an address only for the two standard address scripts; a
+  // pay-to-pubkey output has none, although the index files it under one.
+  let kind = address_script_kind(&output.script_pubkey);
+  let address = kind.and(output.address.as_ref());
+  Vout {
+    value: coins_fixed8(output.value),
+    n: output.vout_index,
+    script_pub_key: ScriptPubKey {
+      hex: hex::encode(&output.script_pubkey),
+      asm: asm::script_pubkey_asm(&output.script_pubkey),
+      addresses: address.map(|address| [address.0.clone()]),
+      kind: address.and(kind),
+    },
+    spent_txid: output
+      .spent_by
+      .as_ref()
+      .map(|spender| utils::view_hex(spender.txid.as_bytes(), HashEndian::Ser)),
+    spent_index: output.spent_by.as_ref().map(|spender| spender.vout),
+    spent_height,
+  }
+}
+
+/// Insight's name for the address type of a script, for the two scripts that
+/// pay to an address.
+fn address_script_kind(script: &[u8]) -> Option<&'static str> {
+  match script {
+    [0x76, 0xa9, 0x14, hash @ .., 0x88, 0xac] if hash.len() == 20 => Some("pubkeyhash"),
+    [0xa9, 0x14, hash @ .., 0x87] if hash.len() == 20 => Some("scripthash"),
+    _ => None,
+  }
+}
+
+/// Rename the stored coinbase payload to the node's field names.
+fn cb_tx(stored: &Value) -> Option<CbTx> {
+  let display_hash = |key: &str| {
+    let bytes = hex::decode(stored.get(key)?.as_str()?).ok()?;
+    Some(utils::view_hex(&bytes, HashEndian::Ser))
+  };
+  Some(CbTx {
+    version: stored.get("version")?.clone(),
+    height: stored.get("height")?.clone(),
+    merkle_root_mn_list: display_hash("merkleRootMnList")?,
+    merkle_root_quorums: display_hash("merkleRootQuorums"),
+    best_cl_height_diff: stored
+      .get("bestClHeightDiff")
+      .filter(|value| !value.is_null())
+      .cloned(),
+    best_cl_signature: stored
+      .get("bestClSignature")
+      .and_then(Value::as_str)
+      .map(str::to_owned),
+    credit_pool_balance: stored
+      .get("creditPoolBalance")
+      .and_then(Value::as_i64)
+      .map(JsNum::coins),
+  })
+}
+
+/// Check a transaction id the way the node does, with its messages.
+fn parse_txid(txid: &str) -> Result<HyDbHash, InsightError> {
+  if txid.len() != HASH_HEX_LEN {
+    return Err(InsightError::coded(
+      RPC_INVALID_PARAMETER,
+      format!(
+        "parameter 1 must be of length 64 (not {}, for '{}')",
+        txid.len(),
+        html_text(txid)
+      ),
+    ));
+  }
+  block::parse_hash(txid).ok_or_else(|| {
+    InsightError::coded(
+      RPC_INVALID_PARAMETER,
+      format!(
+        "parameter 1 must be hexadecimal string (not '{}')",
+        html_text(txid)
+      ),
+    )
+  })
+}
+
+/// A mined transaction with every input and output, however many it has.
+async fn load(state: &AppState, txid: HyDbHash) -> Result<Option<HyDbQrTxDetail>, InsightError> {
+  let txs = state.hydb()?.txs();
+  let Some(mut detail) = txs
+    .get(txid)
+    .await
+    .map_err(|e| db_err(e, "insight transaction"))?
+  else {
+    return Ok(None);
+  };
+  // `get` stops at the cap on each side; read on from there.
+  let cap = HYDB_TX_IO_CAP as usize;
+  if detail.inputs.len() == cap {
+    let mut from = HYDB_TX_IO_CAP;
+    loop {
+      let page = txs
+        .inputs(txid, from, HYDB_TX_IO_CAP)
+        .await
+        .map_err(|e| db_err(e, "insight transaction inputs"))?;
+      let fetched = page.items.len() as u32;
+      detail.inputs.extend(page.items);
+      if page.next_cursor.is_none() || fetched == 0 {
+        break;
+      }
+      from = from.saturating_add(fetched);
+    }
+  }
+  if detail.outputs.len() == cap {
+    let mut from = HYDB_TX_IO_CAP;
+    loop {
+      let page = txs
+        .outputs(txid, from, HYDB_TX_IO_CAP)
+        .await
+        .map_err(|e| db_err(e, "insight transaction outputs"))?;
+      let fetched = page.items.len() as u32;
+      detail.outputs.extend(page.items);
+      if page.next_cursor.is_none() || fetched == 0 {
+        break;
+      }
+      from = from.saturating_add(fetched);
+    }
+  }
+  Ok(Some(detail))
+}
+
+/// `GET /tx/:txid`.
+///
+/// # Errors
+///
+/// `400` with the node's message for a malformed id, `404` for an id that is
+/// not on the chain, `503` on a storage failure.
+pub(crate) async fn show(State(state): State<AppState>, Path(txid): Path<String>) -> InsightResult {
+  let hash = parse_txid(&txid)?;
+  let detail = load(&state, hash).await?.ok_or(InsightError::NotFound)?;
+  let mut context = Context::new(&state).await?;
+  Reply::ok(&context.transform(&detail).await?)
+}
+
+/// `GET /rawtx/:txid`.
+///
+/// # Errors
+///
+/// As [`show`].
+pub(crate) async fn show_raw(
+  State(state): State<AppState>,
+  Path(txid): Path<String>,
+) -> InsightResult {
+  let hash = parse_txid(&txid)?;
+  let detail = state
+    .hydb()?
+    .txs()
+    .get(hash)
+    .await
+    .map_err(|e| db_err(e, "insight raw transaction"))?
+    .ok_or(InsightError::NotFound)?;
+  let mut context = Context::new(&state).await?;
+  let tx = context
+    .raw_tx(&detail.txid, detail.block_height.get(), detail.block_pos)
+    .await?;
+  let mut rawtx = Vec::with_capacity(dash_types::codec::encoded_size(tx));
+  tx.encode(&mut rawtx);
+  Reply::ok(&RawTxBody {
+    rawtx: hex::encode(rawtx),
+  })
+}
+
+/// `GET /txs?block=<hash or height>&pageNum=<n>`: one page of a block's
+/// transactions.
+///
+/// # Errors
+///
+/// `400` with the node's message for a malformed or out-of-range block,
+/// `404` for an unknown one, `503` when neither `block` nor `address` is
+/// given, when `address` is (not ported yet), or on a storage failure.
+pub(crate) async fn list(
+  State(state): State<AppState>,
+  RawQuery(query): RawQuery,
+) -> InsightResult {
+  let query = query.as_deref();
+  let block_arg = query_param(query, "block").filter(|arg| !arg.is_empty());
+  let Some(block_arg) = block_arg else {
+    return Err(match query_param(query, "address") {
+      Some(address) if !address.is_empty() => {
+        InsightError::unavailable("Transactions by address are not available yet")
+      }
+      _ => InsightError::unavailable("Block hash or address expected"),
+    });
+  };
+  let page = query_param(query, "pageNum")
+    .and_then(|page| js_parse_int(&page))
+    .and_then(|page| usize::try_from(page).ok())
+    .unwrap_or(0);
+
+  let row = list_block(&state, &block_arg).await?;
+  let txids = block::block_txids(&state, row.height).await?;
+  let mut context = Context::new(&state).await?;
+  let mut txs = Vec::with_capacity(PAGE_LENGTH);
+  for txid in txids
+    .iter()
+    .skip(page.saturating_mul(PAGE_LENGTH))
+    .take(PAGE_LENGTH)
+  {
+    let hash = block::parse_hash(txid)
+      .ok_or_else(|| InsightError::unavailable("Transaction id is not readable"))?;
+    let detail = load(&state, hash)
+      .await?
+      .ok_or_else(|| InsightError::unavailable("Transaction of block is not indexed"))?;
+    txs.push(context.transform(&detail).await?);
+  }
+  Reply::ok(&TxPageBody {
+    pages_total: txids.len().div_ceil(PAGE_LENGTH),
+    txs,
+  })
+}
+
+/// The block `/txs?block=` names, with the node's errors for a bad argument.
+async fn list_block(
+  state: &AppState,
+  arg: &str,
+) -> Result<hyphen_db::query::HyDbQrBlockDetail, InsightError> {
+  let all_digits = arg.bytes().all(|b| b.is_ascii_digit());
+  if arg.len() < 40 && all_digits {
+    return block::resolve(state, arg).await.map_err(|err| match err {
+      InsightError::NotFound => {
+        InsightError::coded(RPC_INVALID_PARAMETER, "Block height out of range")
+      }
+      other => other,
+    });
+  }
+  if arg.len() != HASH_HEX_LEN {
+    return Err(InsightError::coded(
+      RPC_INVALID_PARAMETER,
+      format!(
+        "blockhash must be of length 64 (not {}, for '{}')",
+        arg.len(),
+        html_text(arg)
+      ),
+    ));
+  }
+  if block::parse_hash(arg).is_none() {
+    return Err(InsightError::coded(
+      RPC_INVALID_PARAMETER,
+      format!(
+        "blockhash must be hexadecimal string (not '{}')",
+        html_text(arg)
+      ),
+    ));
+  }
+  block::resolve(state, arg).await
+}
+
+#[cfg(test)]
+mod tests {
+  use axum::http::StatusCode;
+  use hyphen_db::query::{HyDbQrBlockDetail, HyDbQrTxDetail, HyDbQrTxIn, HyDbQrTxOut};
+  use hyphen_db::{HyDbAddress, HyDbHash, HyDbHeight, HyDbOutpoint, HyDbTxType};
+  use serde_json::Value;
+
+  use super::super::block::tests::{block_row, ser_hash};
+  use super::super::testing::get;
+  use crate::live::state::ChainLockSnapshot;
+  use crate::rest::hydb_fake::MemDb;
+  use crate::rest::AppState;
+
+  // Mainnet block 2585009 as the live service served it: the raw block, the
+  // block summary, and both pages of `/txs?block=`. The tests rebuild the
+  // index rows from those answers and expect the same bytes back.
+  const BLOCK_HASH: &str = "00000000000000108d63af4273a657aa2f4da39800f4a7d9832f621c03d7f283";
+  const BLOCK_HEIGHT: u32 = 2_585_009;
+  const RAW_BLOCK: &str = include_str!("fixtures/mainnet-2585009.hex");
+  const BLOCK_JSON: &str = include_str!("fixtures/mainnet-2585009-block.json");
+  const PAGE_0: &str = include_str!("fixtures/mainnet-2585009-txs-page0.json");
+  const PAGE_1: &str = include_str!("fixtures/mainnet-2585009-txs-page1.json");
+  /// The samples were taken 61 confirmations after the block.
+  const TIP_HEIGHT: u32 = BLOCK_HEIGHT + 60;
+
+  fn json(text: &str) -> Value {
+    serde_json::from_str(text).expect("fixture json")
+  }
+
+  fn text(value: &Value) -> &str {
+    value.as_str().expect("string field")
+  }
+
+  fn hash(value: &Value) -> HyDbHash {
+    HyDbHash(ser_hash(text(value)))
+  }
+
+  /// The index row of one transaction, rebuilt from Insight's JSON for it.
+  fn tx_row(tx: &Value, block_pos: i32) -> HyDbQrTxDetail {
+    let inputs = tx["vin"]
+      .as_array()
+      .expect("vin")
+      .iter()
+      .map(|vin| match vin.get("coinbase") {
+        Some(script) => HyDbQrTxIn {
+          vin_index: 0,
+          prev_outpoint: None,
+          coinbase: true,
+          prev_address: None,
+          prev_value: None,
+          script_sig: hex::decode(text(script)).expect("script hex"),
+          sequence: vin["sequence"].as_i64().expect("sequence"),
+        },
+        None => HyDbQrTxIn {
+          vin_index: vin["n"].as_i64().expect("n") as i32,
+          prev_outpoint: Some(HyDbOutpoint {
+            txid: hash(&vin["txid"]),
+            vout: vin["vout"].as_u64().expect("vout") as u32,
+          }),
+          coinbase: false,
+          prev_address: vin["addr"].as_str().map(|a| HyDbAddress(a.to_owned())),
+          prev_value: vin["valueSat"].as_i64(),
+          script_sig: hex::decode(text(&vin["scriptSig"]["hex"])).expect("script hex"),
+          sequence: vin["sequence"].as_i64().expect("sequence"),
+        },
+      })
+      .collect();
+    let outputs: Vec<HyDbQrTxOut> = tx["vout"]
+      .as_array()
+      .expect("vout")
+      .iter()
+      .map(|vout| {
+        let coins: f64 = text(&vout["value"]).parse().expect("value");
+        HyDbQrTxOut {
+          vout_index: vout["n"].as_i64().expect("n") as i32,
+          value: (coins * 1e8).round() as i64,
+          address: vout["scriptPubKey"]["addresses"][0]
+            .as_str()
+            .map(|a| HyDbAddress(a.to_owned())),
+          address_type: None,
+          script_pubkey: hex::decode(text(&vout["scriptPubKey"]["hex"])).expect("script hex"),
+          spent_by: vout["spentTxId"].as_str().map(|spender| HyDbOutpoint {
+            txid: HyDbHash(ser_hash(spender)),
+            vout: vout["spentIndex"].as_u64().expect("spentIndex") as u32,
+          }),
+        }
+      })
+      .collect();
+    HyDbQrTxDetail {
+      txid: hash(&tx["txid"]),
+      block_height: HyDbHeight::new(BLOCK_HEIGHT),
+      block_pos,
+      version: tx["version"].as_i64().expect("version") as i32,
+      tx_type: if tx.get("type").is_some() {
+        HyDbTxType::Coinbase
+      } else {
+        HyDbTxType::Normal
+      },
+      lock_time: tx["locktime"].as_i64().expect("locktime"),
+      size: tx["size"].as_i64().expect("size") as i32,
+      value_out: outputs.iter().map(|output| output.value).sum(),
+      fee: None,
+      inputs,
+      outputs,
+      payload: None,
+    }
+  }
+
+  /// A transaction known only as the spender of an output, at its height.
+  fn spender_row(txid: &str, height: u32) -> HyDbQrTxDetail {
+    HyDbQrTxDetail {
+      txid: HyDbHash(ser_hash(txid)),
+      block_height: HyDbHeight::new(height),
+      block_pos: 1,
+      version: 1,
+      tx_type: HyDbTxType::Normal,
+      lock_time: 0,
+      size: 0,
+      value_out: 0,
+      fee: None,
+      inputs: Vec::new(),
+      outputs: Vec::new(),
+      payload: None,
+    }
+  }
+
+  fn block_detail() -> HyDbQrBlockDetail {
+    let block = json(BLOCK_JSON);
+    HyDbQrBlockDetail {
+      merkle_root: hash(&block["merkleroot"]),
+      time: block["time"].as_i64().expect("time"),
+      nonce: block["nonce"].as_i64().expect("nonce"),
+      version: block["version"].as_i64().expect("version") as i32,
+      size: block["size"].as_i64().expect("size") as i32,
+      tx_count: block["tx"].as_array().expect("tx").len() as i32,
+      chainwork: block["chainwork"].as_str().map(str::to_owned),
+      ..block_row(
+        BLOCK_HEIGHT,
+        BLOCK_HASH,
+        text(&block["previousblockhash"]),
+        u32::from_str_radix(text(&block["bits"]), 16).expect("bits"),
+      )
+    }
+  }
+
+  /// The block, its thirteen transactions and their spenders, under a tip
+  /// and a ChainLock as they stood when the samples were taken.
+  fn state() -> AppState {
+    let mut db = MemDb::new()
+      .with_block(block_detail())
+      .with_raw_block(
+        ser_hash(BLOCK_HASH),
+        hex::decode(RAW_BLOCK.trim()).expect("raw block hex"),
+      )
+      .with_tip(TIP_HEIGHT, [0x11; 32]);
+    let mut block_pos = 0;
+    for page in [PAGE_0, PAGE_1] {
+      for tx in json(page)["txs"].as_array().expect("txs") {
+        for vout in tx["vout"].as_array().expect("vout") {
+          if let Some(spender) = vout["spentTxId"].as_str() {
+            let height = vout["spentHeight"].as_u64().expect("spentHeight") as u32;
+            db = db.with_tx(spender_row(spender, height));
+          }
+        }
+        db = db.with_tx(tx_row(tx, block_pos));
+        block_pos += 1;
+      }
+    }
+    let mut state = crate::tests::app_state();
+    state.hydb = db.into_hydb();
+    state.live_state.set_chainlock(ChainLockSnapshot {
+      block_hash: vec![0x11; 32],
+      block_height: Some(TIP_HEIGHT as i32),
+      core_height: Some(TIP_HEIGHT as i32),
+      raw_chainlock: Vec::new(),
+      seen_at: 0,
+    });
+    state
+  }
+
+  #[tokio::test]
+  async fn block_pages_match_the_live_answer_byte_for_byte() {
+    for (path, expected) in [
+      (format!("/txs?block={BLOCK_HASH}"), PAGE_0),
+      (format!("/txs?block={BLOCK_HASH}&pageNum=0"), PAGE_0),
+      (format!("/txs?block={BLOCK_HEIGHT}&pageNum=1"), PAGE_1),
+    ] {
+      let answer = get(state(), &path).await;
+      assert_eq!(answer.status, StatusCode::OK, "{path}");
+      assert_eq!(answer.body, expected.trim(), "{path}");
+    }
+  }
+
+  #[tokio::test]
+  async fn a_page_past_the_end_is_empty_with_the_real_page_count() {
+    let answer = get(state(), &format!("/txs?block={BLOCK_HASH}&pageNum=5")).await;
+    assert_eq!(answer.body, r#"{"pagesTotal":2,"txs":[]}"#);
+  }
+
+  #[tokio::test]
+  async fn single_transactions_match_their_entry_in_the_page() {
+    let page = json(PAGE_0);
+    for tx in page["txs"].as_array().expect("txs") {
+      let answer = get(state(), &format!("/tx/{}", text(&tx["txid"]))).await;
+      assert_eq!(answer.status, StatusCode::OK);
+      let served: Value = serde_json::from_str(&answer.body).expect("json");
+      assert_eq!(&served, tx, "{}", tx["txid"]);
+    }
+  }
+
+  #[tokio::test]
+  async fn block_summary_matches_the_live_answer() {
+    let answer = get(state(), &format!("/block/{BLOCK_HASH}")).await;
+    let mut served: Value = serde_json::from_str(&answer.body).expect("json");
+    let mut expected = json(BLOCK_JSON);
+    // The fixture chain holds this one block: no neighbour to name, and no
+    // previous block to read the reward's difficulty from.
+    for value in [&mut served, &mut expected] {
+      let object = value.as_object_mut().expect("object");
+      object.remove("nextblockhash");
+      object.remove("reward");
+    }
+    assert_eq!(served, expected);
+  }
+
+  #[tokio::test]
+  async fn raw_transaction_is_cut_from_the_stored_block() {
+    // The second-to-last transaction of page 0, as `/rawtx` served it.
+    let answer = get(
+      state(),
+      "/rawtx/72013367b5637fb3b3095e8eaeb879a95747e86ad26a873db941391bd011cc25",
+    )
+    .await;
+    assert_eq!(
+      answer.body,
+      r#"{"rawtx":"0100000001e7d2227cd35dfaabde4dceeefb431470b5580891b6c99ecd95ef36e205ab30a9000000006b483045022100e747d1feba1bdc0b18e0bc42194e356f0f75a85973624e8ce6feb2972a28edc2022048168352ccefec87d738dba310275660d2560e82af3ebb2e04a276100bc3f8a4012103b957d8562353a8f49d97b8af11e6b386dfc65b01a74c9d2409810d3e4e3e461fffffffff022a303402000000001976a914f40fbe0a4f0aef63fca0d2bb7cc26114a6cfae0388ac07fcbe03000000001976a914729fa4984edcd6d03bfd6e9dd2c5e6593509b62988ac00000000"}"#
+    );
+  }
+
+  #[tokio::test]
+  async fn a_lock_on_another_block_at_that_height_locks_nothing_here() {
+    let state = state();
+    // The best ChainLock names a different block at this block's height:
+    // the index is on a branch the lock does not cover.
+    state.live_state.set_chainlock(ChainLockSnapshot {
+      block_hash: vec![0x22; 32],
+      block_height: Some(BLOCK_HEIGHT as i32),
+      core_height: Some(BLOCK_HEIGHT as i32),
+      raw_chainlock: Vec::new(),
+      seen_at: 0,
+    });
+    let txid = "72013367b5637fb3b3095e8eaeb879a95747e86ad26a873db941391bd011cc25";
+    let answer = get(state, &format!("/tx/{txid}")).await;
+    let served: Value = serde_json::from_str(&answer.body).expect("json");
+    assert_eq!(served["txlock"], false);
+
+    // The same height with the indexed block's own hash does lock it.
+    let state = self::state();
+    state.live_state.set_chainlock(ChainLockSnapshot {
+      block_hash: hex::decode(BLOCK_HASH).expect("hash hex"),
+      block_height: Some(BLOCK_HEIGHT as i32),
+      core_height: Some(BLOCK_HEIGHT as i32),
+      raw_chainlock: Vec::new(),
+      seen_at: 0,
+    });
+    let answer = get(state, &format!("/tx/{txid}")).await;
+    let served: Value = serde_json::from_str(&answer.body).expect("json");
+    assert_eq!(served["txlock"], true);
+  }
+
+  #[tokio::test]
+  async fn a_block_that_changed_under_the_request_is_not_served_from() {
+    // The index row places the transaction one position off, as it would
+    // after another block took this height between the two reads.
+    let page = json(PAGE_0);
+    let tx = &page["txs"][1];
+    let mut state = crate::tests::app_state();
+    state.hydb = MemDb::new()
+      .with_block(block_detail())
+      .with_raw_block(
+        ser_hash(BLOCK_HASH),
+        hex::decode(RAW_BLOCK.trim()).expect("raw block hex"),
+      )
+      .with_tx(tx_row(tx, 2))
+      .with_tip(TIP_HEIGHT, [0x11; 32])
+      .into_hydb();
+    let answer = get(state, &format!("/rawtx/{}", text(&tx["txid"]))).await;
+    assert_eq!(answer.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+      answer.body,
+      "Chain reorganised during the request, try again"
+    );
+  }
+
+  #[tokio::test]
+  async fn transaction_lookups_fail_as_the_node_does() {
+    let answer = get(state(), "/tx/zz").await;
+    assert_eq!(answer.status, StatusCode::BAD_REQUEST);
+    assert_eq!(answer.content_type, "text/html; charset=utf-8");
+    assert_eq!(
+      answer.body,
+      "parameter 1 must be of length 64 (not 2, for 'zz'). Code:-8"
+    );
+
+    let unknown = "0".repeat(64);
+    for path in [format!("/tx/{unknown}"), format!("/rawtx/{unknown}")] {
+      let answer = get(state(), &path).await;
+      assert_eq!(answer.status, StatusCode::NOT_FOUND, "{path}");
+      assert_eq!(answer.body, "Not found", "{path}");
+    }
+  }
+
+  #[tokio::test]
+  async fn transaction_lists_fail_as_insight_does() {
+    let answer = get(state(), "/txs").await;
+    assert_eq!(answer.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(answer.body, "Block hash or address expected");
+
+    let answer = get(state(), "/txs?block=zz").await;
+    assert_eq!(answer.status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+      answer.body,
+      "blockhash must be of length 64 (not 2, for 'zz'). Code:-8"
+    );
+
+    let unknown = "0".repeat(64);
+    let answer = get(state(), &format!("/txs?block={unknown}")).await;
+    assert_eq!(answer.status, StatusCode::NOT_FOUND);
+    assert_eq!(answer.body, "Not found");
+  }
+
+  #[tokio::test]
+  async fn a_pay_to_pubkey_output_has_no_address() {
+    // Block 100's coinbase as the live service shows it: the index files a
+    // pay-to-pubkey output under an address, Insight does not print one.
+    let txid = "732d33ce3dd39f929fb4a7028d4748bc9ea46ede249362ccea886da413d4887d";
+    let spender = "2e98aa905859bc466124416abacb587fa18634f1d93d50a4724b77ee5c75fdac";
+    let mut block = block_row(
+      100,
+      "00000fcef4b9e3b5aa2371dc7f310a8cc2e27171121d656e77f59464e7c0d400",
+      "000009fede9186ba3e2b72065ed0466109258bfd603c9909caa973cdc3566d07",
+      0x1e0f_fff0,
+    );
+    block.time = 1_390_103_944;
+    let coinbase = HyDbQrTxDetail {
+      txid: HyDbHash(ser_hash(txid)),
+      block_height: HyDbHeight::new(100),
+      block_pos: 0,
+      version: 1,
+      tx_type: HyDbTxType::Coinbase,
+      lock_time: 0,
+      size: 106,
+      value_out: 50_000_000_000,
+      fee: None,
+      inputs: vec![HyDbQrTxIn {
+        vin_index: 0,
+        prev_outpoint: None,
+        coinbase: true,
+        prev_address: None,
+        prev_value: None,
+        script_sig: hex::decode("0164010f062f503253482f").expect("script hex"),
+        sequence: 4_294_967_295,
+      }],
+      outputs: vec![HyDbQrTxOut {
+        vout_index: 0,
+        value: 50_000_000_000,
+        address: Some(HyDbAddress("XfakeAddressOfThePubkey".to_owned())),
+        address_type: None,
+        script_pubkey: hex::decode(
+          "210249d65cbbad4325cc9a765e27733d740f1905567366d581bd1e58f1391562a158ac",
+        )
+        .expect("script hex"),
+        spent_by: Some(HyDbOutpoint {
+          txid: HyDbHash(ser_hash(spender)),
+          vout: 109,
+        }),
+      }],
+      payload: None,
+    };
+    let mut state = crate::tests::app_state();
+    state.hydb = MemDb::new()
+      .with_block(block)
+      .with_tx(coinbase)
+      .with_tx(spender_row(spender, 13_745))
+      .with_tip(2_585_065, [0x11; 32])
+      .into_hydb();
+    state.live_state.set_chainlock(ChainLockSnapshot {
+      block_hash: vec![0x11; 32],
+      block_height: Some(2_585_065),
+      core_height: Some(2_585_065),
+      raw_chainlock: Vec::new(),
+      seen_at: 0,
+    });
+    let answer = get(state, &format!("/tx/{txid}")).await;
+    assert_eq!(
+      answer.body,
+      r#"{"txid":"732d33ce3dd39f929fb4a7028d4748bc9ea46ede249362ccea886da413d4887d","version":1,"locktime":0,"vin":[{"coinbase":"0164010f062f503253482f","sequence":4294967295,"n":0}],"vout":[{"value":"500.00000000","n":0,"scriptPubKey":{"hex":"210249d65cbbad4325cc9a765e27733d740f1905567366d581bd1e58f1391562a158ac","asm":"0249d65cbbad4325cc9a765e27733d740f1905567366d581bd1e58f1391562a158 OP_CHECKSIG"},"spentTxId":"2e98aa905859bc466124416abacb587fa18634f1d93d50a4724b77ee5c75fdac","spentIndex":109,"spentHeight":13745}],"blockhash":"00000fcef4b9e3b5aa2371dc7f310a8cc2e27171121d656e77f59464e7c0d400","blockheight":100,"confirmations":2584966,"time":1390103944,"blocktime":1390103944,"isCoinBase":true,"valueOut":500,"size":106,"txlock":true}"#
+    );
+  }
+}

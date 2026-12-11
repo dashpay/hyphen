@@ -45,6 +45,7 @@ pub struct LiveState {
   mempool_summary: SingletonCell<MempoolSummary>,
   mempool: Shared<MempoolTxs>,
   governance: Shared<Governance>,
+  governance_summary: SingletonCell<GovernanceSummary>,
 }
 
 impl LiveState {
@@ -213,6 +214,28 @@ impl LiveState {
   /// The current governance object count.
   pub fn governance_object_total(&self) -> i64 {
     self.governance.read().objects.len() as i64
+  }
+
+  /// Every current vote for one object, in no particular order. Empty when
+  /// the object has no votes or is not held.
+  pub fn governance_votes_all(&self, object_hash: &[u8]) -> Vec<Arc<GovVote>> {
+    self
+      .governance
+      .read()
+      .votes
+      .get(object_hash)
+      .cloned()
+      .unwrap_or_default()
+  }
+
+  /// What the node last reported about governance as a whole, or `None`
+  /// before the first refresh.
+  pub fn governance_summary(&self) -> Option<Arc<GovernanceSummary>> {
+    self.governance_summary.get()
+  }
+
+  pub fn set_governance_summary(&self, summary: GovernanceSummary) {
+    self.governance_summary.set(summary);
   }
 
   /// Current votes for one object, newest-first by `(updated_at, vote_hash)`,
@@ -674,6 +697,23 @@ pub struct GovVote {
   pub outcome: Option<i32>,
   pub vote_time: Option<i64>,
   pub raw_vote: Vec<u8>,
+  pub updated_at: i64,
+}
+
+/// The node's own summary of governance, refreshed with the proposals.
+///
+/// These are the answers of calls the proposal rows cannot be built from:
+/// the parameters and superblock schedule, the object and vote totals, and
+/// the superblock triggers, which exist only in the days before a superblock.
+#[derive(Debug, Clone)]
+pub struct GovernanceSummary {
+  /// `getgovernanceinfo`, as the node answered.
+  pub info: Value,
+  /// `gobject count`, as the node answered.
+  pub count: Value,
+  /// `gobject list all triggers`: object hash in display order, then the
+  /// object as the node listed it.
+  pub triggers: Vec<(String, Value)>,
   pub updated_at: i64,
 }
 
