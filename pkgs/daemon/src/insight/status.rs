@@ -65,8 +65,9 @@ struct BestChainLockEnvelope {
   bestchainlock: BestChainLock,
 }
 
+/// The node's answer to `getbestchainlock`.
 #[derive(Debug, Serialize)]
-struct BestChainLock {
+pub(super) struct BestChainLock {
   blockhash: String,
   height: i32,
   signature: String,
@@ -99,13 +100,18 @@ struct Version {
 }
 
 /// The indexed tip: its height, its hash in display order, and its `bits`.
-struct Tip {
-  height: u32,
-  hash: String,
-  bits: u32,
+pub(super) struct Tip {
+  pub(super) height: u32,
+  pub(super) hash: String,
+  pub(super) bits: u32,
 }
 
-async fn tip(state: &AppState) -> Result<Tip, InsightError> {
+/// Read the indexed tip.
+///
+/// # Errors
+///
+/// `503` while the index has no tip.
+pub(super) async fn tip(state: &AppState) -> Result<Tip, InsightError> {
   let hydb = state.hydb()?;
   let tip = hydb
     .status()
@@ -206,7 +212,7 @@ fn js_value(value: &Value) -> NodeValue {
 
 /// Insight names the network after its address format: `livenet` for
 /// mainnet addresses, `testnet` for everything else.
-fn network_name(state: &AppState) -> &'static str {
+pub(super) fn network_name(state: &AppState) -> &'static str {
   const MAINNET_P2PKH_VERSION: u8 = 76;
   if state.p2pkh_version == MAINNET_P2PKH_VERSION {
     "livenet"
@@ -216,6 +222,17 @@ fn network_name(state: &AppState) -> &'static str {
 }
 
 async fn best_chainlock(state: &AppState) -> InsightResult {
+  Reply::ok(&BestChainLockEnvelope {
+    bestchainlock: chainlock(state).await?,
+  })
+}
+
+/// The best ChainLock the daemon knows, as the node reports it.
+///
+/// # Errors
+///
+/// `400` with the node's message when there is no ChainLock to report.
+pub(super) async fn chainlock(state: &AppState) -> Result<BestChainLock, InsightError> {
   let no_chainlock = || InsightError::coded(RPC_INTERNAL_ERROR, "Unable to find any ChainLock");
   let snapshot = state.live_state.chainlock().ok_or_else(no_chainlock)?;
   let height = snapshot.block_height.ok_or_else(no_chainlock)?;
@@ -238,22 +255,21 @@ async fn best_chainlock(state: &AppState) -> InsightResult {
       .is_some(),
     Err(_) => false,
   };
-  Reply::ok(&BestChainLockEnvelope {
-    bestchainlock: BestChainLock {
-      blockhash: block_hash,
-      height,
-      signature: hex::encode(signature),
-      known_block,
-    },
+  Ok(BestChainLock {
+    blockhash: block_hash,
+    height,
+    signature: hex::encode(signature),
+    known_block,
   })
 }
 
-/// `GET /sync`.
+/// The indexed height, if there is one, and how far the index is in whole
+/// percent of the node's height.
 ///
 /// # Errors
 ///
 /// `503` when the index tip cannot be read.
-pub(crate) async fn sync(State(state): State<AppState>) -> InsightResult {
+pub(super) async fn progress(state: &AppState) -> Result<(Option<u32>, f64), InsightError> {
   let height = state
     .hydb()?
     .status()
@@ -262,7 +278,16 @@ pub(crate) async fn sync(State(state): State<AppState>) -> InsightResult {
     .map_err(|e| db_err(e, "insight sync tip"))?
     .map(|tip| tip.height.get());
   let node_tip = state.node_tip.load(std::sync::atomic::Ordering::Relaxed);
-  let percentage = sync_percentage(height, node_tip);
+  Ok((height, sync_percentage(height, node_tip)))
+}
+
+/// `GET /sync`.
+///
+/// # Errors
+///
+/// `503` when the index tip cannot be read.
+pub(crate) async fn sync(State(state): State<AppState>) -> InsightResult {
+  let (height, percentage) = progress(&state).await?;
   Reply::ok(&Sync {
     status: if percentage >= 100.0 {
       "finished"

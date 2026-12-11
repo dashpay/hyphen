@@ -13,6 +13,7 @@ use async_trait::async_trait;
 use crate::error::DaemonError;
 use crate::index::visor::OverlayPlan;
 use crate::init::Options;
+use crate::insight::socket::{AddressVersions, SocketHub};
 use crate::lifecycle::Lifecycle;
 use crate::live::state::LiveState;
 use crate::live::StreamHub;
@@ -77,6 +78,9 @@ impl std::fmt::Debug for LiveVisorOptionsInput {
 #[derive(Clone, Debug)]
 pub(crate) struct LiveHandles {
   pub stream_hub: Option<Arc<StreamHub>>,
+  /// The Insight layer's socket.io endpoint, which pushes live events as the
+  /// stream does and is switched on with it.
+  pub insight_socket: Option<Arc<SocketHub>>,
   /// In-RAM live state — written by the refresh workers, read by REST handlers.
   pub live_state: Arc<LiveState>,
 }
@@ -93,6 +97,7 @@ struct LiveTasks {
   governance_zmq: Option<tokio::task::JoinHandle<()>>,
   live_zmq: Option<tokio::task::JoinHandle<()>>,
   stream: Option<tokio::task::JoinHandle<()>>,
+  insight_socket: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl LiveTasks {
@@ -108,6 +113,7 @@ impl LiveTasks {
       governance_zmq: None,
       live_zmq: None,
       stream: None,
+      insight_socket: None,
     }
   }
 }
@@ -124,6 +130,7 @@ struct LiveWorkers {
   governance_zmq: Option<SupervisedHandle<crate::live::LiveWorker>>,
   live_zmq: Option<SupervisedHandle<crate::live::LiveWorker>>,
   stream: Option<SupervisedHandle<crate::live::LiveWorker>>,
+  insight_socket: Option<SupervisedHandle<crate::live::LiveWorker>>,
 }
 
 impl LiveWorkers {
@@ -139,6 +146,7 @@ impl LiveWorkers {
       governance_zmq: None,
       live_zmq: None,
       stream: None,
+      insight_socket: None,
     }
   }
 }
@@ -193,11 +201,18 @@ impl LiveVisor {
     let stream_hub = cfg
       .stream_enabled
       .then(|| Arc::new(StreamHub::new(cfg.stream_client_buffer)));
+    let insight_socket = cfg.stream_enabled.then(|| {
+      Arc::new(SocketHub::new(AddressVersions {
+        p2pkh: cfg.p2pkh_version,
+        p2sh: cfg.p2sh_version,
+      }))
+    });
     let live_state = Arc::new(LiveState::new());
     Self {
       cfg,
       handles: LiveHandles {
         stream_hub,
+        insight_socket,
         live_state,
       },
       tasks: LiveTasks::empty(),
@@ -371,6 +386,27 @@ impl Visor for LiveVisor {
       let (task, worker) = spawn_live_supervised_task(Arc::clone(&self.cfg.lifecycle), spec);
       self.tasks.stream = Some(task);
       self.workers.stream = Some(worker);
+    }
+
+    if let Some(hub) = self.handles.insight_socket.clone() {
+      let tx = live_zmq_tx.as_ref().ok_or_else(|| {
+        DaemonError::Config("live.enable_stream requires core.zmq.enabled".to_owned())
+      })?;
+      let spec =
+        crate::live::insight_socket_supervised_task(crate::live::InsightSocketWorkerTaskConfig {
+          events: tx.clone(),
+          feed: crate::insight::socket::Feed {
+            hub,
+            db: self.cfg.hydb.clone(),
+            live_state: Arc::clone(&self.handles.live_state),
+            mempool_enabled: self.cfg.mempool_enabled,
+            islock_enabled: self.cfg.islock_enabled,
+          },
+          lifecycle: Arc::clone(&self.cfg.lifecycle),
+        });
+      let (task, worker) = spawn_live_supervised_task(Arc::clone(&self.cfg.lifecycle), spec);
+      self.tasks.insight_socket = Some(task);
+      self.workers.insight_socket = Some(worker);
     }
 
     if self.cfg.mempool_enabled {
@@ -555,6 +591,21 @@ impl Visor for LiveVisor {
       await_supervisable_task(
         "live",
         "stream hub",
+        task,
+        &worker,
+        &self.cfg.lifecycle,
+        sigterm,
+        graceful_deadline,
+      )
+      .await;
+    }
+    if let (Some(task), Some(worker)) = (
+      self.tasks.insight_socket.take(),
+      self.workers.insight_socket.take(),
+    ) {
+      await_supervisable_task(
+        "live",
+        "insight socket",
         task,
         &worker,
         &self.cfg.lifecycle,

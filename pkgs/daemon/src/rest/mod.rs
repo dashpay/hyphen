@@ -204,6 +204,9 @@ pub struct AppState {
   pub live: LiveCapabilities,
   pub overlays: OverlayCapabilities,
   pub stream_hub: Option<Arc<StreamHub>>,
+  /// The connections of the Insight layer's socket.io endpoint; `None`
+  /// while `live.enable_stream` is off, and the endpoint with it.
+  pub(crate) insight_socket: Option<Arc<crate::insight::socket::SocketHub>>,
   pub live_state: Arc<LiveState>,
   pub stream_heartbeat_secs: u64,
   /// Node tip observed by ingest polling (-1 = unknown): lets `sync_status`
@@ -596,6 +599,7 @@ pub fn router(
   // so it is nested beside the `/api/v1` routes rather than under their
   // layers. Request metrics cover both.
   let insight = crate::insight::router(state.clone()).layer(CompressionLayer::new());
+  let socket_state = state.clone();
 
   Router::new()
     .route("/api/v1/blocks", get(block_rest::list_blocks))
@@ -650,6 +654,11 @@ pub fn router(
       server_metrics,
       metrics_middleware,
     ))
+    // Insight's socket.io endpoint sits at the root of the site, where its
+    // clients look for it. It is merged after the request metrics on
+    // purpose: a long poll is held for up to a ping interval by design, and
+    // would drown the latency figures of the routes that are measured.
+    .merge(crate::insight::socket::router(socket_state))
     .merge(swagger_ui())
 }
 
