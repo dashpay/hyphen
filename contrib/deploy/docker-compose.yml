@@ -80,6 +80,26 @@ services:
       - net-rates
       - net-currency
 
+  # Answers POST /insight-api/tx/send and /tx/sendix: hands the transaction
+  # to the network through DAPI and answers in the shape the Insight API
+  # gives. DAPI_ADDRESSES replaces the network's seed evonodes.
+  broadcast:
+    image: node:24.23.0-alpine
+    restart: unless-stopped
+    user: node
+    read_only: true
+    cap_drop:
+      - ALL
+    command: ["node", "/srv/broadcast.js"]
+    environment:
+      - HYPHEN_NETWORK=${HYPHEN_NETWORK:-mainnet}
+      - DAPI_ADDRESSES=${DAPI_ADDRESSES:-}
+    volumes:
+      - ./broadcast/broadcast.js:/srv/broadcast.js:ro
+    networks:
+      - net-dapi
+      - net-broadcast
+
   nginx:
     image: linuxserver/swag:5.10.0
     restart: unless-stopped
@@ -87,6 +107,7 @@ services:
       - hyphend
       - webui
       - currency
+      - broadcast
     cap_add:
       - NET_ADMIN
     environment:
@@ -108,12 +129,16 @@ services:
       - net-api
       - net-web
       - net-currency
+      - net-broadcast
 
 networks:
   net-edge:
   net-p2p:
   net-rates:
+  net-dapi:
   net-currency:
+    internal: true
+  net-broadcast:
     internal: true
   net-dash:
     internal: true

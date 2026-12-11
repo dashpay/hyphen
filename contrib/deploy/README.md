@@ -4,22 +4,25 @@ Production deployment for the Hyphen block explorer.
 
 ## Architecture
 
-Six containers run across eight Docker networks. Five are internal;
+Seven containers run across ten Docker networks. Six are internal;
 `net-edge` carries the published ports, `net-p2p` gives the Core node
-its outbound peer-to-peer connections and `net-rates` gives the currency
-container its one outbound request. Only the nginx container exposes
-ports to the host.
+its outbound peer-to-peer connections, `net-rates` gives the currency
+container its one outbound request and `net-dapi` gives the broadcast
+container its way to DAPI. Only the nginx container exposes ports to the
+host.
 
-| Network        | Members           | Purpose                             |
-| -------------- | ----------------- | ----------------------------------- |
-| `net-edge`     | nginx             | Published HTTP and HTTPS ports      |
-| `net-p2p`      | dashd             | Core peer-to-peer connections       |
-| `net-rates`    | currency          | Outbound request for exchange rates |
-| `net-dash`     | dashd, hyphend    | Core node RPC and ZMQ               |
-| `net-db`       | postgres, hyphend | Database access                     |
-| `net-api`      | hyphend, nginx    | API reverse proxy                   |
-| `net-web`      | webui, nginx      | Frontend reverse proxy              |
-| `net-currency` | currency, nginx   | Exchange-rate reverse proxy         |
+| Network         | Members           | Purpose                             |
+| --------------- | ----------------- | ----------------------------------- |
+| `net-edge`      | nginx             | Published HTTP and HTTPS ports      |
+| `net-p2p`       | dashd             | Core peer-to-peer connections       |
+| `net-rates`     | currency          | Outbound request for exchange rates |
+| `net-dapi`      | broadcast         | Outbound requests to DAPI           |
+| `net-dash`      | dashd, hyphend    | Core node RPC and ZMQ               |
+| `net-db`        | postgres, hyphend | Database access                     |
+| `net-api`       | hyphend, nginx    | API reverse proxy                   |
+| `net-web`       | webui, nginx      | Frontend reverse proxy              |
+| `net-currency`  | currency, nginx   | Exchange-rate reverse proxy         |
+| `net-broadcast` | broadcast, nginx  | Transaction reverse proxy           |
 
 The nginx container applies rate limiting and security headers, and
 proxies requests to the appropriate backend. hyphend sets the CORS headers
@@ -37,7 +40,9 @@ take POST and Insight answers the rest itself; a request body may be up to
 100 kB; and the explorer's security headers are replaced by one that lets
 other sites load the answers, which is what clients of that API do.
 
-One route is not hyphend's. Insight's `/insight-api/currency` passes on
+Two things are not hyphend's: exchange rates and sending a transaction.
+
+Insight's `/insight-api/currency` passes on
 exchange rates that it fetches from a third party
 (`https://www.dashcentral.org/api/v1/public`), and hyphend has no route to
 the internet. The `currency` container (`currency/currency.js`, a single
@@ -47,6 +52,25 @@ last rates it has, and zeros before the first success, as Insight does.
 `CURRENCY_SOURCE_URL` and `CURRENCY_REFRESH_MINUTES` in its environment
 change the source and the interval. A deployment that does not want the
 outbound request can remove the container; the path then answers `502`.
+
+Insight's `POST /insight-api/tx/send` and `/tx/sendix` hand a signed
+transaction to the node, and hyphend never writes to the node. The
+`broadcast` container (`broadcast/broadcast.js`, again a single file for
+the stock Node image) takes those two requests and hands the transaction
+to the network through DAPI, the API evonodes serve to the public. It
+answers as Insight does: `{"txid":"..."}`, or the node's own message and
+code as `400 <message>. Code:<n>`, which it restores from DAPI's wording.
+It holds no key and no credential, and cannot reach hyphend, the database
+or the Core node. Under any other method the two paths stay hyphend's.
+
+It starts from the seed evonodes of the network named by `HYPHEN_NETWORK`
+and tries up to three addresses for one transaction.
+`DAPI_ADDRESSES` in `.env` replaces the list with addresses of your own,
+separated by commas (for example `https://203.0.113.7:443`); each needs a
+certificate that Node accepts. A deployment that should not send
+transactions can remove the container; `POST` on the two paths then
+answers `502`. `node --test contrib/deploy/broadcast/broadcast.test.js`
+runs its tests.
 
 ## Requirements
 
@@ -177,6 +201,7 @@ docker compose up -d hyphend webui
 | `nginx/static.conf`       | webui `/etc/nginx/conf.d/default.conf` | nginx |
 | `nginx/`                  | `/etc/nginx/hyphen/` (both profiles) | nginx  |
 | `currency/currency.js`    | currency `/srv/currency.js`          | JavaScript |
+| `broadcast/broadcast.js`  | broadcast `/srv/broadcast.js`        | JavaScript |
 | `.env`                    | Interpolated by `docker-compose.yml` |        |
 
 ## Network segmentation
@@ -192,5 +217,8 @@ Each container is attached only to the networks it requires:
 - **currency** is on `net-rates`, for its outbound request, and on
   `net-currency`, where only nginx can reach it. It cannot reach hyphend,
   the database or the Core node.
-- **nginx** is on `net-api`, `net-web` and `net-currency`, and on
+- **broadcast** is on `net-dapi`, for its requests to DAPI, and on
+  `net-broadcast`, where only nginx can reach it. It cannot reach hyphend,
+  the database or the Core node either.
+- **nginx** is on `net-api`, `net-web`, `net-currency` and `net-broadcast`, and on
   `net-edge` for the host-exposed ports that carry external traffic.
