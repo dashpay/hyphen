@@ -183,7 +183,7 @@ How the answers are shaped:
 | `GET /masternodes/list`, `GET /masternodes/validate/:payee` | ported | Insight's fixed deprecation notice |
 | `GET /utils/estimatefee` | ported | The live service answers every call with the node's `Method not found. Code:-32601`, because the node removed `estimatefee`. So does this layer |
 | `GET /sporks` | ported | The node's `spork show`, read by the live network refresh on its schedule and kept in the node's order. Needs `[live] enable_network`; until the first read the answer is Insight's own `503 Impossible to get Sporks Data` |
-| `GET /currency` | not ported | Insight fetches exchange rates from a third party every ten minutes |
+| `GET /currency` | served by the deployment, not by hyphend | Insight passes on exchange rates that it fetches from a third party at most every ten minutes. hyphend answers from the chain and makes no outbound request, so this path answers Insight's `404` body here. The reverse proxy in `contrib/deploy` sends it to a small container that does what Insight's controller does (`contrib/deploy/currency/currency.js`); a deployment with another proxy needs the same rule |
 | `GET /messages/verify`, `POST /messages/verify` | ported | Computed from the request alone; see [Signed Messages](#signed-messages) |
 
 ### Signed Messages
@@ -237,6 +237,7 @@ These are differences in what a client can observe on the ported routes.
 - **The valid, delete and endorsed tallies in `/gobject/get` are fixed at zero.** Proposals are voted on with the funding signal; the others are unused in practice. A proposal that does carry such a vote shows it on Insight and not here. `/gobject/votes/current` still lists the vote itself
 - **Only proposals have their votes kept.** Triggers exist in the days before a superblock; they are listed and shown, but `/gobject/votes/current` for a trigger answers with an empty `result`
 - **An object whose data is not JSON is left out of `/gobject/list`.** Insight fails the whole request on such an object
+- **`/currency` shares one fetch.** The container in `contrib/deploy` lets requests that arrive during a fetch wait for it, gives the fetch ten seconds, and keeps the last rates when the source answers something unreadable. Insight starts a fetch per request while it has no rates, sets no limit, and does not survive an unreadable answer
 - **Express conveniences are not reproduced**: `ETag` and `304` answers, case-insensitive paths, the optional trailing slash, and the `X-Powered-By` header
 - **No rate limiter and no `Cache-Control`.** Insight's limiter (`429`) and its optional cache headers belong to the deployment; the nginx in `contrib/deploy` limits requests
 - **A negative `pageNum`** is read as page zero on `/txs?block=`. On `/txs?address=` it does what it does in Insight
@@ -282,8 +283,7 @@ In the order a drop-in replacement needs it:
 3. **Sending transactions.** `POST /tx/send` and `/tx/sendix` need `sendrawtransaction` on the node, with the node's error codes passed back. REST handlers have no route to the node today, by design, so this needs a decision on where a write path lives
 4. **The remaining special-transaction objects**, each checked against a recorded answer of its type
 5. **Of governance** `/gobject/check`, `/gobject/deserialize` and, with the write path of point 3, `/gobject/submit`
-6. **`/currency`**, which needs a source of exchange rates
-7. **The socket.io events**, if any client still depends on them
-8. **A read of blocks by time.** `/blocks` finds its window on height and reads two days of block rows for one day. A read on `idx_blocks_time` in `hyphen-db`, ordered as the node orders its timestamp index, would do it in one query and remove the row limit and the assumption about block times under [Known Differences](#known-differences). The coinbase script on the block row would save the two reads per block for `poolInfo`
-9. **`spentHeight` in one read.** `hyphen-db` knows the spend height of an output; carrying it on the output row would save a lookup per spent output
-10. **A message digest from the primitives library.** `/messages/verify` hashes the signed message with the hash library the primitives crates are built on, because they keep their own function for it private. Once they export it, the daemon's direct dependency on `bitcoin_hashes` can go
+6. **The socket.io events**, if any client still depends on them
+7. **A read of blocks by time.** `/blocks` finds its window on height and reads two days of block rows for one day. A read on `idx_blocks_time` in `hyphen-db`, ordered as the node orders its timestamp index, would do it in one query and remove the row limit and the assumption about block times under [Known Differences](#known-differences). The coinbase script on the block row would save the two reads per block for `poolInfo`
+8. **`spentHeight` in one read.** `hyphen-db` knows the spend height of an output; carrying it on the output row would save a lookup per spent output
+9. **A message digest from the primitives library.** `/messages/verify` hashes the signed message with the hash library the primitives crates are built on, because they keep their own function for it private. Once they export it, the daemon's direct dependency on `bitcoin_hashes` can go

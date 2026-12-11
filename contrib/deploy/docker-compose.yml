@@ -64,12 +64,29 @@ services:
     networks:
       - net-web
 
+  # Answers /insight-api/currency: fetches exchange rates from a third party
+  # and serves them in the shape the Insight API gives them.
+  currency:
+    image: node:24.23.0-alpine
+    restart: unless-stopped
+    user: node
+    read_only: true
+    cap_drop:
+      - ALL
+    command: ["node", "/srv/currency.js"]
+    volumes:
+      - ./currency/currency.js:/srv/currency.js:ro
+    networks:
+      - net-rates
+      - net-currency
+
   nginx:
     image: linuxserver/swag:5.10.0
     restart: unless-stopped
     depends_on:
       - hyphend
       - webui
+      - currency
     cap_add:
       - NET_ADMIN
     environment:
@@ -90,10 +107,14 @@ services:
       - net-edge
       - net-api
       - net-web
+      - net-currency
 
 networks:
   net-edge:
   net-p2p:
+  net-rates:
+  net-currency:
+    internal: true
   net-dash:
     internal: true
   net-db:

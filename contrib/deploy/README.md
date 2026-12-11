@@ -4,19 +4,22 @@ Production deployment for the Hyphen block explorer.
 
 ## Architecture
 
-Five containers run across six Docker networks. Four are internal;
-`net-edge` carries the published ports and `net-p2p` gives the Core node
-its outbound peer-to-peer connections. Only the nginx container exposes
+Six containers run across eight Docker networks. Five are internal;
+`net-edge` carries the published ports, `net-p2p` gives the Core node
+its outbound peer-to-peer connections and `net-rates` gives the currency
+container its one outbound request. Only the nginx container exposes
 ports to the host.
 
-| Network    | Members           | Purpose                        |
-| ---------- | ----------------- | ------------------------------ |
-| `net-edge` | nginx             | Published HTTP and HTTPS ports |
-| `net-p2p`  | dashd             | Core peer-to-peer connections  |
-| `net-dash` | dashd, hyphend    | Core node RPC and ZMQ          |
-| `net-db`   | postgres, hyphend | Database access                |
-| `net-api`  | hyphend, nginx    | API reverse proxy              |
-| `net-web`  | webui, nginx      | Frontend reverse proxy         |
+| Network        | Members           | Purpose                             |
+| -------------- | ----------------- | ----------------------------------- |
+| `net-edge`     | nginx             | Published HTTP and HTTPS ports      |
+| `net-p2p`      | dashd             | Core peer-to-peer connections       |
+| `net-rates`    | currency          | Outbound request for exchange rates |
+| `net-dash`     | dashd, hyphend    | Core node RPC and ZMQ               |
+| `net-db`       | postgres, hyphend | Database access                     |
+| `net-api`      | hyphend, nginx    | API reverse proxy                   |
+| `net-web`      | webui, nginx      | Frontend reverse proxy              |
+| `net-currency` | currency, nginx   | Exchange-rate reverse proxy         |
 
 The nginx container applies rate limiting and security headers, and
 proxies requests to the appropriate backend. hyphend sets the CORS headers
@@ -24,6 +27,26 @@ itself. The webui is a static SvelteKit build served by an internal nginx
 instance (`nginx/static.conf`), together with its runtime configuration at
 `/webui.conf`; API calls from the browser reach hyphend through the public
 URL via the proxy.
+
+## Insight-compatible API
+
+hyphend also serves a port of the Insight API under `/insight-api`
+(`contrib/doc/insight-api.md`). The proxy passes that path to hyphend with
+rules of its own: every method is let through, because some Insight routes
+take POST and Insight answers the rest itself; a request body may be up to
+100 kB; and the explorer's security headers are replaced by one that lets
+other sites load the answers, which is what clients of that API do.
+
+One route is not hyphend's. Insight's `/insight-api/currency` passes on
+exchange rates that it fetches from a third party
+(`https://www.dashcentral.org/api/v1/public`), and hyphend has no route to
+the internet. The `currency` container (`currency/currency.js`, a single
+file for the stock Node image) fetches them at most every ten minutes and
+answers that path in Insight's shape; when the source fails it serves the
+last rates it has, and zeros before the first success, as Insight does.
+`CURRENCY_SOURCE_URL` and `CURRENCY_REFRESH_MINUTES` in its environment
+change the source and the interval. A deployment that does not want the
+outbound request can remove the container; the path then answers `502`.
 
 ## Requirements
 
@@ -153,6 +176,7 @@ docker compose up -d hyphend webui
 | `webui/<network>.conf`    | webui `/etc/hyphen/webui.conf`       | TOML   |
 | `nginx/static.conf`       | webui `/etc/nginx/conf.d/default.conf` | nginx |
 | `nginx/`                  | `/etc/nginx/hyphen/` (both profiles) | nginx  |
+| `currency/currency.js`    | currency `/srv/currency.js`          | JavaScript |
 | `.env`                    | Interpolated by `docker-compose.yml` |        |
 
 ## Network segmentation
@@ -165,5 +189,8 @@ Each container is attached only to the networks it requires:
 - **hyphend** is on `net-dash`, `net-db`, and `net-api`; it reaches the
   Core node, the database, and is reachable by nginx for API proxying.
 - **webui** is on `net-web` and can only communicate with nginx.
-- **nginx** is on `net-api` and `net-web`, and on `net-edge` for the
-  host-exposed ports that carry external traffic.
+- **currency** is on `net-rates`, for its outbound request, and on
+  `net-currency`, where only nginx can reach it. It cannot reach hyphend,
+  the database or the Core node.
+- **nginx** is on `net-api`, `net-web` and `net-currency`, and on
+  `net-edge` for the host-exposed ports that carry external traffic.
