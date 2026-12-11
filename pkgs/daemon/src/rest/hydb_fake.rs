@@ -35,6 +35,9 @@ pub(crate) struct MemDb {
   raw_blocks: HashMap<[u8; 32], Vec<u8>>,
   txs: HashMap<[u8; 32], HyDbQrTxDetail>,
   tip: Option<HyDbQrChainTip>,
+  addr_summaries: HashMap<String, HyDbQrAddrSummary>,
+  addr_txs: HashMap<String, Vec<HyDbQrAddrTx>>,
+  addr_utxos: HashMap<String, Vec<HyDbQrUtxo>>,
 }
 
 impl MemDb {
@@ -66,6 +69,36 @@ impl MemDb {
       height: HyDbHeight::new(height),
       hash: HyDbHash(hash),
     });
+    self
+  }
+
+  /// Seed the precomputed summary of one address.
+  pub(crate) fn with_addr_summary(mut self, summary: HyDbQrAddrSummary) -> Self {
+    self
+      .addr_summaries
+      .insert(summary.address.0.clone(), summary);
+    self
+  }
+
+  /// Seed one row of an address's transaction history. Rows may be seeded in
+  /// any order; `history` serves them newest first.
+  pub(crate) fn with_addr_tx(mut self, address: &str, row: HyDbQrAddrTx) -> Self {
+    self
+      .addr_txs
+      .entry(address.to_owned())
+      .or_default()
+      .push(row);
+    self
+  }
+
+  /// Seed one unspent output of an address. Any order; `utxos` serves them
+  /// newest first.
+  pub(crate) fn with_utxo(mut self, address: &str, utxo: HyDbQrUtxo) -> Self {
+    self
+      .addr_utxos
+      .entry(address.to_owned())
+      .or_default()
+      .push(utxo);
     self
   }
 
@@ -216,30 +249,112 @@ impl HyDbTxIdx for MemDb {
 
 #[async_trait]
 impl HyDbAddrIdx for MemDb {
-  async fn summary(&self, _address: HyDbAddress) -> HyDbResult<Option<HyDbQrAddrSummary>> {
-    Ok(None)
+  async fn summary(&self, address: HyDbAddress) -> HyDbResult<Option<HyDbQrAddrSummary>> {
+    Ok(self.addr_summaries.get(&address.0).cloned())
   }
 
-  async fn exists(&self, _address: HyDbAddress) -> HyDbResult<bool> {
-    Ok(false)
+  async fn exists(&self, address: HyDbAddress) -> HyDbResult<bool> {
+    Ok(self.addr_summaries.contains_key(&address.0))
   }
+
+  // The two paged reads below follow the Postgres arm's contract, so that a
+  // handler walking cursors is tested against the real paging: the same
+  // order, the same clamp on `limit`, the same cursor text, and a cursor
+  // only when a further row exists.
 
   async fn history(
     &self,
-    _address: HyDbAddress,
-    _limit: u32,
-    _before: Option<HyDbCursor>,
+    address: HyDbAddress,
+    limit: u32,
+    before: Option<HyDbCursor>,
   ) -> HyDbResult<HyDbPage<HyDbQrAddrTx>> {
-    Ok(HyDbPage::last(Vec::new()))
+    type Key = (u32, i32, [u8; 32]);
+    let key = |row: &HyDbQrAddrTx| -> Key { (row.block_height.get(), row.block_pos, row.txid.0) };
+    let before: Option<Key> = match before {
+      None => None,
+      Some(HyDbCursor(text)) => {
+        let bad = || HyDbError::Decode(format!("invalid address-tx cursor: {text}"));
+        let mut parts = text.splitn(3, ':');
+        let height = parts.next().and_then(|part| part.parse().ok());
+        let pos = parts.next().and_then(|part| part.parse().ok());
+        let txid = parts
+          .next()
+          .and_then(|part| hex::decode(part).ok())
+          .and_then(|bytes| <[u8; 32]>::try_from(bytes).ok());
+        match (height, pos, txid) {
+          (Some(height), Some(pos), Some(txid)) => Some((height, pos, txid)),
+          _ => return Err(bad()),
+        }
+      }
+    };
+    let mut rows: Vec<HyDbQrAddrTx> = self
+      .addr_txs
+      .get(&address.0)
+      .map(|rows| {
+        rows
+          .iter()
+          .filter(|row| before.is_none_or(|before| key(row) < before))
+          .cloned()
+          .collect()
+      })
+      .unwrap_or_default();
+    rows.sort_by_key(|row| std::cmp::Reverse(key(row)));
+    let limit = limit.clamp(1, 200) as usize;
+    let has_more = rows.len() > limit;
+    rows.truncate(limit);
+    // The cursor is the sort key of the last row, its id bytes as stored.
+    let next = rows.last().filter(|_| has_more).map(|row| {
+      let (height, block_pos, stored) = key(row);
+      HyDbCursor(format!("{height}:{block_pos}:{}", hex::encode(stored)))
+    });
+    Ok(HyDbPage::new(rows, next))
   }
 
   async fn utxos(
     &self,
-    _address: HyDbAddress,
-    _limit: u32,
-    _before: Option<HyDbCursor>,
+    address: HyDbAddress,
+    limit: u32,
+    before: Option<HyDbCursor>,
   ) -> HyDbResult<HyDbPage<HyDbQrUtxo>> {
-    Ok(HyDbPage::last(Vec::new()))
+    type Key = (u32, [u8; 36]);
+    let key = |utxo: &HyDbQrUtxo| -> Key { (utxo.block_height.get(), utxo.outpoint.packed()) };
+    let before: Option<Key> = match before {
+      None => None,
+      Some(HyDbCursor(text)) => {
+        let parsed = text.split_once(':').and_then(|(height, outpoint)| {
+          let height = height.parse().ok()?;
+          let outpoint = <[u8; 36]>::try_from(hex::decode(outpoint).ok()?).ok()?;
+          Some((height, outpoint))
+        });
+        match parsed {
+          Some(key) => Some(key),
+          None => return Err(HyDbError::Decode(format!("invalid utxo cursor: {text}"))),
+        }
+      }
+    };
+    let mut rows: Vec<HyDbQrUtxo> = self
+      .addr_utxos
+      .get(&address.0)
+      .map(|rows| {
+        rows
+          .iter()
+          .filter(|utxo| before.is_none_or(|before| key(utxo) < before))
+          .cloned()
+          .collect()
+      })
+      .unwrap_or_default();
+    rows.sort_by_key(|utxo| std::cmp::Reverse(key(utxo)));
+    let limit = limit.clamp(1, 500) as usize;
+    let has_more = rows.len() > limit;
+    rows.truncate(limit);
+    let next = rows.last().filter(|_| has_more).map(|utxo| {
+      HyDbCursor(format!(
+        "{}:{}",
+        utxo.block_height.get(),
+        hex::encode(utxo.outpoint.packed())
+      ))
+    });
+    Ok(HyDbPage::new(rows, next))
   }
 
   async fn rich_list(

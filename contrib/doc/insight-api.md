@@ -82,7 +82,7 @@ Status of each route: **ported** means it is served and tested against answers r
 | `GET /tx/:txid` | partial | Transaction index, with all inputs and outputs however many there are. Gaps: transactions still in the mempool answer `404`; of the special-transaction objects only `cbTx` is built |
 | `GET /rawtx/:txid` | partial | Cut from the stored raw block. Mempool transactions answer `404` |
 | `GET /txs?block=&pageNum=` | ported | As `/tx`, ten per page |
-| `GET /txs?address=&pageNum=` | not ported | Answers `503`. Needs the address work below |
+| `GET /txs?address=&pageNum=` | ported | The address's transactions, mempool first, then mined newest first, ten per page; see [Addresses](#addresses). `block` wins when both are given. Insight does not check the address on this route, so every address the node would not take is `Invalid address. Code:-5` |
 | `POST /tx/send`, `POST /tx/sendix` | not ported | Needs a way to hand a transaction to the node; see [Remaining Work](#remaining-work) |
 
 Fields of a transaction and where they come from:
@@ -95,15 +95,40 @@ Fields of a transaction and where they come from:
 
 ### Addresses
 
-None of these is ported. The index holds what they need (`address_stats`, `address_txs`, `utxo_set`, and the live mempool view for the unconfirmed fields), but Insight's paging is by offset and its multi-address answers merge several addresses, and `hyphen-db` has queries for neither yet.
+All of these need the address index (`[indices] address`); without it they answer `503 Address index is not enabled`. The code is in `insight/addr.rs`.
 
-| Route | Notes |
+| Route | Status | Source in Hyphen |
+| --- | --- | --- |
+| `GET /addr/:addr`, `GET /addrs/:addrs` | ported | `address_stats` for the totals, `address_txs` for `transactions`, the live mempool view for the unconfirmed fields. `noTxList=1` drops the list; `from` and `to` cut it when both are given. For `/addrs` the totals are added up and `addrStr` is an array |
+| `GET /addr/:addr/balance`, `/totalReceived`, `/totalSent`, `/unconfirmedBalance`, and the same four under `/addrs/:addrs` | ported | One amount in base units as a bare JSON number |
+| `GET /addr/:addr/utxo`, `GET /addrs/:addrs/utxo`, `POST /addrs/utxo` | ported | `utxo_set`, with the mempool's outputs ahead of the mined ones and the outputs a mempool transaction spends left out |
+| `GET /addrs/:addrs/utxopage`, `POST /addrs/utxopage` | ported | The same list in the node service's own field names, cut by `from` and `to` and filtered by `fromHeight` and `toHeight` |
+| `GET /addrs/:addrs/txs`, `POST /addrs/txs` | ported | Full transactions as on `/tx`, with `from`, `to`, `noAsm`, `noScriptSig`, `noSpent`. A transaction still in the mempool has `blockheight: -1`, no `blockhash`, and the time of the request as `time` |
+
+Insight builds these answers from four lists the node's address index gives it, and adds offset paging. Hyphen's index reads one address at a time and pages by cursor, so the lists are rebuilt in the node's order first. What that order is was read from the sources and then checked against the live service:
+
+- **`transactions` of one address** are in index order: by height, then by position in the block. **Of several addresses** they are ordered by height and then by the transaction id's hex text. Insight reverses either list. Two transactions of one block can therefore swap places when a second address joins the request
+- **Totals are added per address named.** An address named twice counts twice; its transactions are still listed once
+- **`txApperances` counts distinct mined transactions**, which for several addresses means reading every history row of each
+- **Unspent outputs** are read address by address in the order of the node's index (transaction id bytes, then the output index as stored) and sorted by height after each address with a sort that is not stable. The order of outputs that share a height is whatever that sort leaves; `insight/nodesort.rs` repeats it step for step
+- **`scriptPubKey` of a mined output** is the output's own script, so a pay-to-pubkey output filed under its key's address shows the pay-to-pubkey script. Of a mempool output it is the script that pays to the address, which is what Insight builds for those
+- **`/utxopage` prints the node service's items as they are**: `outputIndex` and `script` where `/utxo` has `vout` and `scriptPubKey`, no `amount`, no `confirmations`, and `timestamp` on a mempool output. `totalItems` counts mined outputs only, and outputs a mempool transaction spends are dropped after the page is cut, so a page can come out short
+- **`fromHeight` or `toHeight` on `/addrs/.../txs` empties `items`.** The node service filters a list of transaction ids on a `height` they do not carry. `totalItems` and the echoed heights are still there
+
+Limits and refusals, with Insight's texts:
+
+| Case | Answer |
 | --- | --- |
-| `GET /addr/:addr`, `GET /addrs/:addrs` | Summary with `transactions`, newest first, cut by `from` and `to`; `noTxList=1` drops the list. For several addresses the sums are combined and `addrStr` is an array |
-| `GET /addr/:addr/balance`, `/totalReceived`, `/totalSent`, `/unconfirmedBalance`, and the same four under `/addrs/:addrs` | One number from the summary |
-| `GET /addr/:addr/utxo`, `GET /addrs/:addrs/utxo`, `POST /addrs/utxo` | Unspent outputs, newest first, mempool outputs ahead of mined ones |
-| `GET /addrs/:addrs/utxopage`, `POST /addrs/utxopage` | The same with `from`, `to`, `fromHeight`, `toHeight` and `totalItems` |
-| `GET /addrs/:addrs/txs`, `POST /addrs/txs` | Full transactions of several addresses with `from`, `to`, `noAsm`, `noScriptSig`, `noSpent` |
+| Summary: `to - from` above 1000 | `503 "from" (0) and "to" (1001) range should be less than or equal to 1000` |
+| History: `to - from` above 50. Ten per request when `to` is not given | `503 "from" (0) and "to" (51) range should be less than or equal to 50` |
+| Any list: `from` not below `to` | `503 Invalid state: "from" (5) is expected to be less than "to" (2)` |
+| History and `/utxopage`: `fromHeight` not below `toHeight` | `503 Invalid state: "fromHeight" (5) is expected to be less than "toHeight" (1)` |
+| `/utxopage`: `from` above `to`; `to - from` above 1000 | `400 fromArg higher than toArg. Code:2`; `400 range exceeds max of 1000. Code:3` |
+| A negative `from` or `to` | Counts from the end of the list, as JavaScript's `slice` does |
+
+An address is checked twice, as in Insight. First by Insight's address library, which knows mainnet and testnet at once: `400 Invalid address: <reason>. Code:1`, the reason being `Non-base58 character`, `Input string too short`, `Checksum mismatch`, `Address buffers must be exactly 21 bytes.` or `Address has mismatched network type.` (the last two end in a full stop of their own). Then by the node, which takes only its own network: `400 Invalid address. Code:-5`, except on `/addrs/.../utxo`, where Insight turns that into an empty list. An empty first address is `400 Must include address. Code:1`. White space around an address is accepted by both.
+
+The POST routes read `addrs`, `from`, `to`, `fromHeight` and `toHeight` from a form or a JSON object of at most 100 kB; the query string wins over the body.
 
 ### Governance
 
@@ -160,9 +185,16 @@ These are differences in what a client can observe on the ported routes.
 - **An object whose data is not JSON is left out of `/gobject/list`.** Insight fails the whole request on such an object
 - **Express conveniences are not reproduced**: `ETag` and `304` answers, case-insensitive paths, the optional trailing slash, and the `X-Powered-By` header
 - **No rate limiter and no `Cache-Control`.** Insight's limiter (`429`) and its optional cache headers belong to the deployment; the nginx in `contrib/deploy` limits requests
-- **A negative `pageNum`** is read as page zero
+- **A negative `pageNum`** is read as page zero on `/txs?block=`. On `/txs?address=` it does what it does in Insight
+- **The unconfirmed fields come from the daemon's mempool view**, which holds the most recent transactions (`[live] recent_mempool_txs`, 250 by default), not the whole mempool, and is empty with `[live] enable_mempool` off. `ts` and the order of mempool entries follow the time the daemon first saw a transaction. A transaction that is in the view and already indexed counts as mined
+- **A spend by a mempool transaction is not shown on the output it spends.** Insight prints the spender in `spentTxId` with `spentHeight: -1`; here the three fields stay `null` until the spender is mined. The address routes do leave such an output out of the unspent lists
+- **Long histories are refused.** The index pages by cursor, so an offset deep into one address, or a request for several addresses, reads every row before it. A request that would read more than 50,000 history rows answers `503 Address has more history than one request reads here`; one that would read more than 100,000 unspent outputs answers `503 Address has more unspent outputs than one request reads here`. Insight has neither limit
+- **`/utxopage` with a window the node service refuses answers `503`** with the assertion's text (`from` equal to `to`, or `fromHeight` not below `toHeight`). No answer of Insight's is recorded for these windows
+- **A POST without a usable `addrs` answers `500` with one line**, such as `TypeError: Cannot read properties of undefined (reading 'split')`. Insight's handler throws there and Express prints a page with the stack trace. A body that is not JSON answers `400`, one above 100 kB `413`, likewise with one line
+- **An address with a character outside Latin-1** is always `Checksum mismatch`. Insight's decoder does not refuse such a character; it decodes garbage, which for a string of a few characters can fail the length test first
+- **The body of a GET request is ignored**, and a compressed request body is not unpacked. Insight reads `addrs` and the paging options from either
 
-Not yet compared with the node, because no recorded answer covers them: the names of uncommon script opcodes, `vin[].addr` for an input that spends a pay-to-pubkey output, and a trigger on the governance routes (none existed when the answers were recorded; what is served follows from Insight's code).
+Not yet compared with the node, because no recorded answer covers them: the names of uncommon script opcodes; `vin[].addr` for an input that spends a pay-to-pubkey output; a trigger on the governance routes (none existed when the answers were recorded; what is served follows from Insight's code); every answer with a mempool transaction in it (built from the Insight sources); two unspent outputs of one address at the same height; and the heap sort the node's sort falls back to on input built to defeat it.
 
 ## How It Is Checked
 
@@ -173,6 +205,12 @@ The tests in `pkgs/daemon/src/insight` hold answers recorded from the live servi
 - The status routes, the error bodies, the JSONP wrapper, the `404` body and the CORS headers are each compared with the recorded answer for the same request
 - Governance starts from the node's side: what the mainnet node answered to `gobject list all proposals` and `gobject get`, the calls the refresh makes, was recorded in the same moment as Insight's answers (block 2585088, 28 proposals). The tests put the node's answers through the refresh's own row builder and expect Insight's `/gobject/list` and `/gobject/get` byte for byte, and `/gobject/votes/current`, `/gobject/info` and `/gobject/count` byte for byte up to the `id`
 - The superblock budget is compared with Insight's answer at thirty heights: before the first superblock, on both sides of each yearly decline and of the height from which the share doubled, and far beyond the tip. The ways a height can be written or be refused are each compared with the recorded answer
+- The address routes are checked against four sets of mainnet addresses, chosen old and quiet so the recordings stay true:
+  - one address with 23 transactions and 21 unspent outputs: its summary with every paging variant, the four figures, `/utxo`, `/utxopage`, two windows of `/addrs/.../txs` and two pages of `/txs?address=`
+  - two addresses that were paid and spent by the same two transactions in one block, which shows the two orders of `transactions`, the doubled totals of an address named twice, and the three `no…` switches on a spending transaction
+  - two addresses with 360 unspent outputs at heights they mostly share, recorded in both orders of the two, which pins the node's unstable sort
+  - the address of the key that the coinbase of block 1000 pays to, whose unspent output shows the pay-to-pubkey script it has and not the address's
+- `fixtures/mainnet-addr-answers.json` holds 73 recorded requests whose answers do not depend on the tip, among them every address refusal; one test replays them all and compares status, content type and body
 
 What the tests cannot show is that the index rows Hyphen builds from a real chain are the rows the tests assume. That needs a synced instance next to an Insight host and a comparison of the two over a list of paths.
 
@@ -181,8 +219,8 @@ What the tests cannot show is that the index rows Hyphen builds from a real chai
 In the order a drop-in replacement needs it:
 
 1. **Compare against a synced instance**, and keep the comparison as a script that can be rerun before a release
-2. **Addresses.** Offset reads over `address_txs` and `utxo_set`, a merged read for several addresses, and the unconfirmed fields from the live mempool view. This also completes `/txs?address=`
-3. **Mempool transactions** on `/tx` and `/rawtx`, from the live mempool view
+2. **Address reads by offset.** The address routes walk the index's cursors to reach an offset and read every history row to merge several addresses. A read of `address_txs` by offset, a count of distinct transactions over several addresses, and a merged read would remove the row limits under [Known Differences](#known-differences) and most of the cost
+3. **Mempool transactions** on `/tx` and `/rawtx`, from the live mempool view. The JSON of one is already built for the address routes
 4. **Sending transactions.** `POST /tx/send` and `/tx/sendix` need `sendrawtransaction` on the node, with the node's error codes passed back. REST handlers have no route to the node today, by design, so this needs a decision on where a write path lives
 5. **`/blocks`**, once `hyphen-db` can list blocks by time range
 6. **The remaining special-transaction objects**, each checked against a recorded answer of its type

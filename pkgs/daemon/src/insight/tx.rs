@@ -22,6 +22,7 @@ use super::{
   block, db_err, html_text, js_parse_int, query_param, reorganised, InsightError, InsightResult,
   Reply,
 };
+use crate::live::state::MempoolTx;
 use crate::rest::AppState;
 use crate::utils::{self, HashEndian};
 
@@ -29,12 +30,13 @@ use crate::utils::{self, HashEndian};
 const RPC_INVALID_PARAMETER: i32 = -8;
 const HASH_HEX_LEN: usize = 64;
 /// Insight pages `/txs` ten transactions at a time.
-const PAGE_LENGTH: usize = 10;
+pub(super) const PAGE_LENGTH: usize = 10;
 /// Special transactions have this version and a non-zero type.
 const SPECIAL_TX_VERSION: i32 = 3;
 
+/// One transaction as Insight prints it.
 #[derive(Debug, Serialize)]
-struct TxBody {
+pub(super) struct TxBody {
   txid: String,
   version: i32,
   #[serde(rename = "type", skip_serializing_if = "Option::is_none")]
@@ -46,8 +48,11 @@ struct TxBody {
   extra_payload: Option<String>,
   vin: Vec<Vin>,
   vout: Vec<Vout>,
-  blockhash: String,
-  blockheight: u32,
+  /// Absent for a transaction that is not in a block yet.
+  #[serde(skip_serializing_if = "Option::is_none")]
+  blockhash: Option<String>,
+  /// `-1` for a transaction that is not in a block yet.
+  blockheight: i64,
   confirmations: i64,
   time: i64,
   #[serde(skip_serializing_if = "Option::is_none")]
@@ -79,8 +84,8 @@ enum Vin {
     vout: Option<u32>,
     sequence: i64,
     n: i32,
-    #[serde(rename = "scriptSig")]
-    script_sig: ScriptSig,
+    #[serde(rename = "scriptSig", skip_serializing_if = "Option::is_none")]
+    script_sig: Option<ScriptSig>,
     addr: Option<String>,
     #[serde(rename = "valueSat")]
     value_sat: Option<i64>,
@@ -93,27 +98,32 @@ enum Vin {
 #[derive(Debug, Serialize)]
 struct ScriptSig {
   hex: String,
-  asm: String,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  asm: Option<String>,
 }
 
+/// The three `spent…` fields are `null` for an unspent output and absent
+/// altogether when the request asked for `noSpent`: the outer `Option` is
+/// whether the field is printed, the inner one its value.
 #[derive(Debug, Serialize)]
 struct Vout {
   value: String,
   n: i32,
   #[serde(rename = "scriptPubKey")]
   script_pub_key: ScriptPubKey,
-  #[serde(rename = "spentTxId")]
-  spent_txid: Option<String>,
-  #[serde(rename = "spentIndex")]
-  spent_index: Option<u32>,
-  #[serde(rename = "spentHeight")]
-  spent_height: Option<u32>,
+  #[serde(rename = "spentTxId", skip_serializing_if = "Option::is_none")]
+  spent_txid: Option<Option<String>>,
+  #[serde(rename = "spentIndex", skip_serializing_if = "Option::is_none")]
+  spent_index: Option<Option<u32>>,
+  #[serde(rename = "spentHeight", skip_serializing_if = "Option::is_none")]
+  spent_height: Option<Option<u32>>,
 }
 
 #[derive(Debug, Serialize)]
 struct ScriptPubKey {
   hex: String,
-  asm: String,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  asm: Option<String>,
   #[serde(skip_serializing_if = "Option::is_none")]
   addresses: Option<[String; 1]>,
   #[serde(rename = "type", skip_serializing_if = "Option::is_none")]
@@ -163,18 +173,28 @@ struct BlockRef {
   decoded: Option<dash_primitives::Block>,
 }
 
+/// Which optional parts of a transaction a request asked to leave out:
+/// Insight's `noAsm`, `noScriptSig` and `noSpent`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct Shape {
+  pub(super) no_asm: bool,
+  pub(super) no_script_sig: bool,
+  pub(super) no_spent: bool,
+}
+
 /// Per-request lookups shared by every transaction of one answer, so a page
 /// of transactions from one block reads that block once.
-struct Context<'a> {
+pub(super) struct Context<'a> {
   state: &'a AppState,
   tip: u32,
   chainlock_height: Option<i64>,
   blocks: HashMap<u32, BlockRef>,
   spend_heights: HashMap<[u8; 32], Option<u32>>,
+  shape: Shape,
 }
 
 impl<'a> Context<'a> {
-  async fn new(state: &'a AppState) -> Result<Self, InsightError> {
+  pub(super) async fn new(state: &'a AppState) -> Result<Self, InsightError> {
     let tip = state
       .hydb()?
       .status()
@@ -190,7 +210,14 @@ impl<'a> Context<'a> {
       chainlock_height,
       blocks: HashMap::new(),
       spend_heights: HashMap::new(),
+      shape: Shape::default(),
     })
+  }
+
+  /// Leave out the parts of each transaction that `shape` names.
+  pub(super) fn with_shape(mut self, shape: Shape) -> Self {
+    self.shape = shape;
+    self
   }
 
   async fn block(&mut self, height: u32) -> Result<&mut BlockRef, InsightError> {
@@ -293,7 +320,11 @@ impl<'a> Context<'a> {
     Ok(height)
   }
 
-  async fn transform(&mut self, detail: &HyDbQrTxDetail) -> Result<TxBody, InsightError> {
+  pub(super) async fn transform(
+    &mut self,
+    detail: &HyDbQrTxDetail,
+  ) -> Result<TxBody, InsightError> {
+    let shape = self.shape;
     let height = detail.block_height.get();
     let (block_hash, block_time) = {
       let block = self.block(height).await?;
@@ -321,16 +352,22 @@ impl<'a> Context<'a> {
         .into_iter()
         .collect()
     } else {
-      detail.inputs.iter().map(spend_input).collect()
+      detail
+        .inputs
+        .iter()
+        .map(|input| spend_input(input, shape))
+        .collect()
     };
 
     let mut vout = Vec::with_capacity(detail.outputs.len());
     for output in &detail.outputs {
+      // The spend height is a lookup per spent output; a request that asked
+      // for no spend fields does not pay for it.
       let spent_height = match &output.spent_by {
-        Some(spender) => self.spend_height(&spender.txid).await?,
-        None => None,
+        Some(spender) if !shape.no_spent => self.spend_height(&spender.txid).await?,
+        _ => None,
       };
-      vout.push(output_body(output, spent_height));
+      vout.push(output_body(output, spent_height, shape));
     }
 
     let value_out: i64 = detail.outputs.iter().map(|output| output.value).sum();
@@ -363,8 +400,8 @@ impl<'a> Context<'a> {
       extra_payload,
       vin,
       vout,
-      blockhash: block_hash,
-      blockheight: height,
+      blockhash: Some(block_hash),
+      blockheight: i64::from(height),
       confirmations,
       time: block_time,
       blocktime: (confirmations != 0).then_some(block_time),
@@ -377,6 +414,109 @@ impl<'a> Context<'a> {
       cb_tx,
     })
   }
+
+  /// A transaction that is still in the mempool, as Insight prints one: no
+  /// block hash, height `-1`, no confirmations and no `blocktime`. `now` is
+  /// the time of the request, which Insight reports as `time` because the
+  /// node gives none for a transaction outside a block.
+  pub(super) fn transform_pending(&self, tx: &MempoolTx, now: i64) -> TxBody {
+    let shape = self.shape;
+    let version = i32::from(tx.version);
+    // Type and payload are not kept on the live row; read them back from
+    // the raw transaction. A row that does not decode shows as a plain one.
+    let special = (version == SPECIAL_TX_VERSION)
+      .then(|| crate::consensus::decode::<dash_primitives::Transaction>(&tx.raw_tx).ok())
+      .flatten()
+      .map(|decoded| {
+        (
+          ((decoded.raw_version() >> 16) & 0xffff) as u16,
+          decoded.extra_payload().clone(),
+        )
+      })
+      .filter(|(kind, _)| *kind != 0);
+    let (kind, extra_payload_size, extra_payload) = match special {
+      Some((kind, payload)) => (
+        Some(kind),
+        (!payload.is_empty()).then_some(payload.len()),
+        (!payload.is_empty()).then(|| hex::encode(&payload)),
+      ),
+      None => (None, None, None),
+    };
+
+    let vin = tx
+      .inputs
+      .iter()
+      .map(|input| Vin::Spend {
+        txid: input
+          .prev_txid
+          .as_ref()
+          .map(|txid| utils::view_hex(txid, HashEndian::Ser)),
+        vout: input.prev_vout.and_then(|vout| u32::try_from(vout).ok()),
+        sequence: input.sequence,
+        n: input.vin_index,
+        script_sig: script_sig(&input.script_sig, shape),
+        addr: input.prev_address.clone(),
+        value_sat: input.prev_value,
+        value: JsNum::coins(input.prev_value.unwrap_or(0)),
+        double_spent_txid: None,
+      })
+      .collect();
+    let vout = tx
+      .outputs
+      .iter()
+      .map(|output| {
+        let kind = address_script_kind(&output.script_pubkey);
+        let address = kind.and(output.address.as_ref());
+        Vout {
+          value: coins_fixed8(output.value),
+          n: output.vout_index,
+          script_pub_key: ScriptPubKey {
+            hex: hex::encode(&output.script_pubkey),
+            asm: (!shape.no_asm).then(|| asm::script_pubkey_asm(&output.script_pubkey)),
+            addresses: address.map(|address| [address.clone()]),
+            kind: address.and(kind),
+          },
+          // Spends by other mempool transactions are not tracked here.
+          spent_txid: (!shape.no_spent).then_some(None),
+          spent_index: (!shape.no_spent).then_some(None),
+          spent_height: (!shape.no_spent).then_some(None),
+        }
+      })
+      .collect();
+
+    let value_out: i64 = tx.outputs.iter().map(|output| output.value).sum();
+    let value_in: i64 = tx.inputs.iter().filter_map(|input| input.prev_value).sum();
+    TxBody {
+      txid: utils::view_hex(&tx.txid, HashEndian::Ser),
+      version,
+      kind,
+      locktime: tx.lock_time,
+      extra_payload_size,
+      extra_payload,
+      vin,
+      vout,
+      blockhash: None,
+      blockheight: -1,
+      confirmations: 0,
+      time: now,
+      blocktime: None,
+      is_coinbase: None,
+      value_out: JsNum::coins(value_out),
+      size: tx.size,
+      value_in: Some(JsNum::coins(value_in)),
+      fees: Some(JsNum::coins(value_in - value_out)),
+      txlock: self.state.live_state.has_islock(&tx.txid),
+      cb_tx: None,
+    }
+  }
+}
+
+/// The input script of a spending input, with the parts `shape` keeps.
+fn script_sig(script: &[u8], shape: Shape) -> Option<ScriptSig> {
+  (!shape.no_script_sig).then(|| ScriptSig {
+    hex: hex::encode(script),
+    asm: (!shape.no_asm).then(|| asm::script_sig_asm(script)),
+  })
 }
 
 /// The height up to which the indexed chain is covered by the best ChainLock
@@ -407,7 +547,7 @@ async fn locked_height(state: &AppState) -> Result<Option<i64>, InsightError> {
   })
 }
 
-fn spend_input(input: &HyDbQrTxIn) -> Vin {
+fn spend_input(input: &HyDbQrTxIn, shape: Shape) -> Vin {
   Vin::Spend {
     txid: input
       .prev_outpoint
@@ -416,10 +556,7 @@ fn spend_input(input: &HyDbQrTxIn) -> Vin {
     vout: input.prev_outpoint.as_ref().map(|outpoint| outpoint.vout),
     sequence: input.sequence,
     n: input.vin_index,
-    script_sig: ScriptSig {
-      hex: hex::encode(&input.script_sig),
-      asm: asm::script_sig_asm(&input.script_sig),
-    },
+    script_sig: script_sig(&input.script_sig, shape),
     addr: input.prev_address.as_ref().map(|address| address.0.clone()),
     value_sat: input.prev_value,
     // JavaScript divides a missing amount as zero.
@@ -428,26 +565,29 @@ fn spend_input(input: &HyDbQrTxIn) -> Vin {
   }
 }
 
-fn output_body(output: &HyDbQrTxOut, spent_height: Option<u32>) -> Vout {
+fn output_body(output: &HyDbQrTxOut, spent_height: Option<u32>, shape: Shape) -> Vout {
   // The node names an address only for the two standard address scripts; a
   // pay-to-pubkey output has none, although the index files it under one.
   let kind = address_script_kind(&output.script_pubkey);
   let address = kind.and(output.address.as_ref());
+  let spent = !shape.no_spent;
   Vout {
     value: coins_fixed8(output.value),
     n: output.vout_index,
     script_pub_key: ScriptPubKey {
       hex: hex::encode(&output.script_pubkey),
-      asm: asm::script_pubkey_asm(&output.script_pubkey),
+      asm: (!shape.no_asm).then(|| asm::script_pubkey_asm(&output.script_pubkey)),
       addresses: address.map(|address| [address.0.clone()]),
       kind: address.and(kind),
     },
-    spent_txid: output
-      .spent_by
-      .as_ref()
-      .map(|spender| utils::view_hex(spender.txid.as_bytes(), HashEndian::Ser)),
-    spent_index: output.spent_by.as_ref().map(|spender| spender.vout),
-    spent_height,
+    spent_txid: spent.then(|| {
+      output
+        .spent_by
+        .as_ref()
+        .map(|spender| utils::view_hex(spender.txid.as_bytes(), HashEndian::Ser))
+    }),
+    spent_index: spent.then(|| output.spent_by.as_ref().map(|spender| spender.vout)),
+    spent_height: spent.then_some(spent_height),
   }
 }
 
@@ -511,7 +651,10 @@ fn parse_txid(txid: &str) -> Result<HyDbHash, InsightError> {
 }
 
 /// A mined transaction with every input and output, however many it has.
-async fn load(state: &AppState, txid: HyDbHash) -> Result<Option<HyDbQrTxDetail>, InsightError> {
+pub(super) async fn load(
+  state: &AppState,
+  txid: HyDbHash,
+) -> Result<Option<HyDbQrTxDetail>, InsightError> {
   let txs = state.hydb()?.txs();
   let Some(mut detail) = txs
     .get(txid)
@@ -596,32 +739,38 @@ pub(crate) async fn show_raw(
   })
 }
 
-/// `GET /txs?block=<hash or height>&pageNum=<n>`: one page of a block's
-/// transactions.
+/// `GET /txs?block=<hash or height>&pageNum=<n>` and
+/// `GET /txs?address=<address>&pageNum=<n>`: one page of ten transactions of
+/// a block, or of an address newest first. `block` wins when both are given.
 ///
 /// # Errors
 ///
-/// `400` with the node's message for a malformed or out-of-range block,
-/// `404` for an unknown one, `503` when neither `block` nor `address` is
-/// given, when `address` is (not ported yet), or on a storage failure.
+/// `400` with the node's message for a malformed or out-of-range block or
+/// an address the node would refuse, `404` for an unknown block, `503` when
+/// neither `block` nor `address` is given, for a page Insight refuses, or on
+/// a storage failure.
 pub(crate) async fn list(
   State(state): State<AppState>,
   RawQuery(query): RawQuery,
 ) -> InsightResult {
   let query = query.as_deref();
-  let block_arg = query_param(query, "block").filter(|arg| !arg.is_empty());
-  let Some(block_arg) = block_arg else {
-    return Err(match query_param(query, "address") {
-      Some(address) if !address.is_empty() => {
-        InsightError::unavailable("Transactions by address are not available yet")
-      }
-      _ => InsightError::unavailable("Block hash or address expected"),
-    });
-  };
   let page = query_param(query, "pageNum")
     .and_then(|page| js_parse_int(&page))
-    .and_then(|page| usize::try_from(page).ok())
     .unwrap_or(0);
+  let block_arg = query_param(query, "block").filter(|arg| !arg.is_empty());
+  let Some(block_arg) = block_arg else {
+    return match query_param(query, "address") {
+      Some(address) if !address.is_empty() => {
+        let (total, txs) = super::addr::history_page(&state, &address, page).await?;
+        Reply::ok(&TxPageBody {
+          pages_total: total.div_ceil(PAGE_LENGTH),
+          txs,
+        })
+      }
+      _ => Err(InsightError::unavailable("Block hash or address expected")),
+    };
+  };
+  let page = usize::try_from(page).unwrap_or(0);
 
   let row = list_block(&state, &block_arg).await?;
   let txids = block::block_txids(&state, row.height).await?;
@@ -682,7 +831,7 @@ async fn list_block(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
   use axum::http::StatusCode;
   use hyphen_db::query::{HyDbQrBlockDetail, HyDbQrTxDetail, HyDbQrTxIn, HyDbQrTxOut};
   use hyphen_db::{HyDbAddress, HyDbHash, HyDbHeight, HyDbOutpoint, HyDbTxType};
@@ -706,20 +855,20 @@ mod tests {
   /// The samples were taken 61 confirmations after the block.
   const TIP_HEIGHT: u32 = BLOCK_HEIGHT + 60;
 
-  fn json(text: &str) -> Value {
+  pub(crate) fn json(text: &str) -> Value {
     serde_json::from_str(text).expect("fixture json")
   }
 
-  fn text(value: &Value) -> &str {
+  pub(crate) fn text(value: &Value) -> &str {
     value.as_str().expect("string field")
   }
 
-  fn hash(value: &Value) -> HyDbHash {
+  pub(crate) fn hash(value: &Value) -> HyDbHash {
     HyDbHash(ser_hash(text(value)))
   }
 
   /// The index row of one transaction, rebuilt from Insight's JSON for it.
-  fn tx_row(tx: &Value, block_pos: i32) -> HyDbQrTxDetail {
+  pub(crate) fn tx_row(tx: &Value, block_pos: i32) -> HyDbQrTxDetail {
     let inputs = tx["vin"]
       .as_array()
       .expect("vin")
@@ -771,7 +920,7 @@ mod tests {
       .collect();
     HyDbQrTxDetail {
       txid: hash(&tx["txid"]),
-      block_height: HyDbHeight::new(BLOCK_HEIGHT),
+      block_height: HyDbHeight::new(tx["blockheight"].as_u64().expect("blockheight") as u32),
       block_pos,
       version: tx["version"].as_i64().expect("version") as i32,
       tx_type: if tx.get("type").is_some() {
@@ -790,7 +939,7 @@ mod tests {
   }
 
   /// A transaction known only as the spender of an output, at its height.
-  fn spender_row(txid: &str, height: u32) -> HyDbQrTxDetail {
+  pub(crate) fn spender_row(txid: &str, height: u32) -> HyDbQrTxDetail {
     HyDbQrTxDetail {
       txid: HyDbHash(ser_hash(txid)),
       block_height: HyDbHeight::new(height),
