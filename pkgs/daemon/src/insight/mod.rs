@@ -20,13 +20,17 @@
 mod addr;
 mod asm;
 mod block;
+mod blocks;
 mod fixed;
 mod gov;
+mod message;
 mod nodesort;
 mod num;
 mod pools;
 mod status;
 mod tx;
+
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::body::Body;
 use axum::extract::{OriginalUri, Request};
@@ -61,6 +65,7 @@ pub(crate) fn router(state: AppState) -> Router {
     .route("/sync", get(status::sync))
     .route("/peer", get(status::peer))
     .route("/version", get(status::version))
+    .route("/blocks", get(blocks::list))
     .route("/block/{blockHash}", get(block::show))
     .route("/rawblock/{blockHash}", get(block::show_raw))
     .route("/block-index/{height}", get(block::block_index))
@@ -76,6 +81,11 @@ pub(crate) fn router(state: AppState) -> Router {
     .route("/masternodes/list", get(fixed::masternodes))
     .route("/masternodes/validate/{payee}", get(fixed::masternodes))
     .route("/utils/estimatefee", get(fixed::estimate_fee))
+    .route("/sporks", get(status::sporks))
+    .route(
+      "/messages/verify",
+      get(message::verify).post(message::verify_posted),
+    )
     .route("/gobject/list", get(gov::list))
     .route("/gobject/list/{filter}", get(gov::list_filtered))
     .route("/gobject/get/{hash}", get(gov::show))
@@ -95,10 +105,15 @@ pub(crate) fn router(state: AppState) -> Router {
 /// function call when the request names a `callback`. A handler cannot see the
 /// query string of every request, so it returns the JSON text and the
 /// [`envelope`] middleware finishes the response.
+///
+/// One route answers through `res.json` instead: its body is JSON whatever
+/// the request says, and it goes out without the `nosniff` header that
+/// `res.jsonp` adds. `jsonp` tells the two apart.
 #[derive(Debug, Clone)]
 pub(crate) struct Reply {
   pub(crate) status: StatusCode,
   pub(crate) json: String,
+  jsonp: bool,
 }
 
 impl Reply {
@@ -107,12 +122,24 @@ impl Reply {
     Self::with_status(StatusCode::OK, value)
   }
 
+  /// Serialize `value` as the body of a `200` answer that is never wrapped
+  /// in a callback: Express's `res.json`.
+  pub(crate) fn plain<T: Serialize>(value: &T) -> Result<Self, InsightError> {
+    let mut reply = Self::with_status(StatusCode::OK, value)?;
+    reply.jsonp = false;
+    Ok(reply)
+  }
+
   fn with_status<T: Serialize>(status: StatusCode, value: &T) -> Result<Self, InsightError> {
     let json = serde_json::to_string(value).map_err(|e| {
       tracing::error!(detail = %e, "serialize Insight answer");
       InsightError::unavailable("Internal error")
     })?;
-    Ok(Self { status, json })
+    Ok(Self {
+      status,
+      json,
+      jsonp: true,
+    })
   }
 }
 
@@ -215,17 +242,20 @@ async fn envelope(request: Request, next: Next) -> Response {
   };
 
   if let Some(reply) = response.extensions_mut().remove::<Reply>() {
-    let (body, content_type) = match callback {
+    let jsonp = reply.jsonp;
+    let (body, content_type) = match callback.filter(|_| jsonp) {
       Some(callback) => (jsonp_body(&callback, &reply.json), SCRIPT_TYPE),
       None => (reply.json, JSON_TYPE),
     };
     *response.body_mut() = Body::from(body);
     let headers = response.headers_mut();
     headers.insert(CONTENT_TYPE, HeaderValue::from_static(content_type));
-    headers.insert(
-      HeaderName::from_static(NOSNIFF),
-      HeaderValue::from_static("nosniff"),
-    );
+    if jsonp {
+      headers.insert(
+        HeaderName::from_static(NOSNIFF),
+        HeaderValue::from_static("nosniff"),
+      );
+    }
   }
 
   let headers = response.headers_mut();
@@ -337,6 +367,15 @@ pub(crate) fn html_text(value: &str) -> String {
     .replace('>', "&gt;")
 }
 
+/// The current time in whole seconds, rounded as `Math.round(Date.now() /
+/// 1000)` rounds it.
+pub(crate) fn unix_now() -> i64 {
+  let millis = SystemTime::now()
+    .duration_since(UNIX_EPOCH)
+    .map_or(0, |elapsed| elapsed.as_millis());
+  i64::try_from((millis + 500) / 1000).unwrap_or(i64::MAX)
+}
+
 /// The error for a request whose reads straddled a chain reorganisation.
 /// Insight has no such case; the caller is told to try again.
 pub(crate) fn reorganised() -> InsightError {
@@ -357,6 +396,8 @@ pub(crate) mod testing {
   pub(crate) struct Answer {
     pub(crate) status: StatusCode,
     pub(crate) content_type: String,
+    /// Whether the answer carries `X-Content-Type-Options: nosniff`.
+    pub(crate) nosniff: bool,
     pub(crate) body: String,
   }
 
@@ -396,12 +437,17 @@ pub(crate) mod testing {
       .get("content-type")
       .map(|v| v.to_str().expect("header text").to_owned())
       .unwrap_or_default();
+    let nosniff = response
+      .headers()
+      .get("x-content-type-options")
+      .is_some_and(|value| value == "nosniff");
     let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
       .await
       .expect("body");
     Answer {
       status,
       content_type,
+      nosniff,
       body: String::from_utf8(bytes.to_vec()).expect("utf-8 body"),
     }
   }

@@ -7,6 +7,7 @@
 //! Insight's transaction routes: `/tx`, `/rawtx` and `/txs`.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use axum::extract::{Path, RawQuery, State};
 use dash_types::codec::BaseCodec;
@@ -19,8 +20,8 @@ use serde_json::Value;
 use super::asm;
 use super::num::{coins_fixed8, JsNum};
 use super::{
-  block, db_err, html_text, js_parse_int, query_param, reorganised, InsightError, InsightResult,
-  Reply,
+  block, db_err, html_text, js_parse_int, query_param, reorganised, unix_now, InsightError,
+  InsightResult, Reply,
 };
 use crate::live::state::MempoolTx;
 use crate::rest::AppState;
@@ -698,15 +699,30 @@ pub(super) async fn load(
   Ok(Some(detail))
 }
 
-/// `GET /tx/:txid`.
+/// A transaction the daemon's mempool view holds. The view is a window of
+/// recent transactions and is empty with the mempool capability off.
+fn pending(state: &AppState, txid: &HyDbHash) -> Option<Arc<MempoolTx>> {
+  if !state.live.mempool {
+    return None;
+  }
+  state.live_state.mempool_tx(txid.as_bytes())
+}
+
+/// `GET /tx/:txid`: a transaction of the chain, or one still in the mempool.
+/// The index is asked first, so a transaction that was just mined and is
+/// still in the mempool view shows as mined.
 ///
 /// # Errors
 ///
 /// `400` with the node's message for a malformed id, `404` for an id that is
-/// not on the chain, `503` on a storage failure.
+/// neither on the chain nor in the mempool view, `503` on a storage failure.
 pub(crate) async fn show(State(state): State<AppState>, Path(txid): Path<String>) -> InsightResult {
   let hash = parse_txid(&txid)?;
-  let detail = load(&state, hash).await?.ok_or(InsightError::NotFound)?;
+  let Some(detail) = load(&state, hash).await? else {
+    let tx = pending(&state, &hash).ok_or(InsightError::NotFound)?;
+    let context = Context::new(&state).await?;
+    return Reply::ok(&context.transform_pending(&tx, unix_now()));
+  };
   let mut context = Context::new(&state).await?;
   Reply::ok(&context.transform(&detail).await?)
 }
@@ -721,13 +737,18 @@ pub(crate) async fn show_raw(
   Path(txid): Path<String>,
 ) -> InsightResult {
   let hash = parse_txid(&txid)?;
-  let detail = state
+  let Some(detail) = state
     .hydb()?
     .txs()
     .get(hash)
     .await
     .map_err(|e| db_err(e, "insight raw transaction"))?
-    .ok_or(InsightError::NotFound)?;
+  else {
+    let tx = pending(&state, &hash).ok_or(InsightError::NotFound)?;
+    return Reply::ok(&RawTxBody {
+      rawtx: hex::encode(&tx.raw_tx),
+    });
+  };
   let mut context = Context::new(&state).await?;
   let tx = context
     .raw_tx(&detail.txid, detail.block_height.get(), detail.block_pos)
@@ -839,7 +860,7 @@ pub(crate) mod tests {
 
   use super::super::block::tests::{block_row, ser_hash};
   use super::super::testing::get;
-  use crate::live::state::ChainLockSnapshot;
+  use crate::live::state::{ChainLockSnapshot, MempoolTx, MempoolTxInput, MempoolTxOutput};
   use crate::rest::hydb_fake::MemDb;
   use crate::rest::AppState;
 
@@ -1067,6 +1088,124 @@ pub(crate) mod tests {
       answer.body,
       r#"{"rawtx":"0100000001e7d2227cd35dfaabde4dceeefb431470b5580891b6c99ecd95ef36e205ab30a9000000006b483045022100e747d1feba1bdc0b18e0bc42194e356f0f75a85973624e8ce6feb2972a28edc2022048168352ccefec87d738dba310275660d2560e82af3ebb2e04a276100bc3f8a4012103b957d8562353a8f49d97b8af11e6b386dfc65b01a74c9d2409810d3e4e3e461fffffffff022a303402000000001976a914f40fbe0a4f0aef63fca0d2bb7cc26114a6cfae0388ac07fcbe03000000001976a914729fa4984edcd6d03bfd6e9dd2c5e6593509b62988ac00000000"}"#
     );
+  }
+
+  // A transaction as the live service showed it while it waited in the
+  // mempool, and its raw form a few seconds later.
+  const MEMPOOL_TX: &str = include_str!("fixtures/mainnet-mempool-tx.json");
+  const MEMPOOL_RAWTX: &str = include_str!("fixtures/mainnet-mempool-rawtx.json");
+
+  /// The row the mempool view holds for a transaction, rebuilt from
+  /// Insight's JSON for it and its raw bytes.
+  fn pending_row(tx: &Value, raw_tx: Vec<u8>) -> MempoolTx {
+    let inputs: Vec<MempoolTxInput> = tx["vin"]
+      .as_array()
+      .expect("vin")
+      .iter()
+      .map(|vin| MempoolTxInput {
+        vin_index: vin["n"].as_i64().expect("n") as i32,
+        sequence: vin["sequence"].as_i64().expect("sequence"),
+        prev_txid: Some(ser_hash(text(&vin["txid"])).to_vec()),
+        prev_vout: Some(vin["vout"].as_i64().expect("vout") as i32),
+        coinbase: None,
+        script_sig: hex::decode(text(&vin["scriptSig"]["hex"])).expect("script hex"),
+        prev_address: vin["addr"].as_str().map(str::to_owned),
+        prev_value: vin["valueSat"].as_i64(),
+      })
+      .collect();
+    let outputs: Vec<MempoolTxOutput> = tx["vout"]
+      .as_array()
+      .expect("vout")
+      .iter()
+      .map(|vout| {
+        let coins: f64 = text(&vout["value"]).parse().expect("value");
+        MempoolTxOutput {
+          vout_index: vout["n"].as_i64().expect("n") as i32,
+          value: (coins * 1e8).round() as i64,
+          script_pubkey: hex::decode(text(&vout["scriptPubKey"]["hex"])).expect("script hex"),
+          address: vout["scriptPubKey"]["addresses"][0]
+            .as_str()
+            .map(str::to_owned),
+        }
+      })
+      .collect();
+    MempoolTx {
+      txid: ser_hash(text(&tx["txid"])).to_vec(),
+      raw_tx,
+      version: tx["version"].as_i64().expect("version") as i16,
+      tx_type: "normal".to_owned(),
+      lock_time: tx["locktime"].as_i64().expect("locktime"),
+      size: tx["size"].as_i64().expect("size") as i32,
+      value_out: outputs.iter().map(|output| output.value).sum(),
+      input_count: inputs.len() as i32,
+      output_count: outputs.len() as i32,
+      fee: None,
+      payload: None,
+      inputs,
+      outputs,
+      first_seen_at: 0,
+      last_seen_at: 0,
+    }
+  }
+
+  #[tokio::test]
+  async fn a_mempool_transaction_is_served_from_the_live_view() {
+    let recorded = json(MEMPOOL_TX);
+    let raw_hex = text(&json(MEMPOOL_RAWTX)["rawtx"]).to_owned();
+    let txid = text(&recorded["txid"]);
+    let mut state = state();
+    state.live.mempool = true;
+    state.live_state.insert_mempool_tx(pending_row(
+      &recorded,
+      hex::decode(&raw_hex).expect("raw transaction hex"),
+    ));
+
+    let before = super::unix_now();
+    let answer = get(state.clone(), &format!("/tx/{txid}")).await;
+    assert_eq!(answer.status, StatusCode::OK);
+    // `time` is the moment of the request, in Insight as here. With the
+    // recorded moment put in its place, the bytes are the recorded ones.
+    let served_time = json(&answer.body)["time"].as_i64().expect("time");
+    assert!((before..=before + 60).contains(&served_time));
+    let recorded_time = recorded["time"].as_i64().expect("time");
+    let body = answer.body.replace(
+      &format!(r#""time":{served_time}"#),
+      &format!(r#""time":{recorded_time}"#),
+    );
+    assert_eq!(body, MEMPOOL_TX.trim());
+
+    let answer = get(state.clone(), &format!("/rawtx/{txid}")).await;
+    assert_eq!(answer.status, StatusCode::OK);
+    assert_eq!(answer.body, MEMPOOL_RAWTX.trim());
+
+    // An InstantSend lock the daemon saw shows on the waiting transaction.
+    state.live_state.record_islock(ser_hash(txid));
+    let answer = get(state.clone(), &format!("/tx/{txid}")).await;
+    assert_eq!(json(&answer.body)["txlock"], true);
+
+    // With the mempool capability off there is no view to look in.
+    state.live.mempool = false;
+    for path in [format!("/tx/{txid}"), format!("/rawtx/{txid}")] {
+      let answer = get(state.clone(), &path).await;
+      assert_eq!(answer.status, StatusCode::NOT_FOUND, "{path}");
+      assert_eq!(answer.body, "Not found", "{path}");
+    }
+  }
+
+  #[tokio::test]
+  async fn a_transaction_in_the_index_and_in_the_mempool_view_is_mined() {
+    // The view can hold a transaction for a moment after its block was
+    // indexed. The index is asked first.
+    let page = json(PAGE_0);
+    let tx = &page["txs"][1];
+    let mut state = state();
+    state.live.mempool = true;
+    state
+      .live_state
+      .insert_mempool_tx(pending_row(tx, Vec::new()));
+    let answer = get(state, &format!("/tx/{}", text(&tx["txid"]))).await;
+    let served: Value = serde_json::from_str(&answer.body).expect("json");
+    assert_eq!(&served, tx);
   }
 
   #[tokio::test]

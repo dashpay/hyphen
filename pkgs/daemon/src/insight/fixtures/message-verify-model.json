@@ -1,0 +1,258 @@
+[
+ {
+  "name": "library vector",
+  "address": "yZKdLYCvDXa2kyQr8Tg3N6c3xeZoK7XDcj",
+  "signature": "IB+LpNmaTAkB8e6fGgocGKuZ2tAXJ4ZmhhVs7FbOOcHjHPgMHycpAFIl1ojb+PA6jyhufeOKQZKjPnI8VQnevRI=",
+  "message": "hello, world",
+  "result": true,
+  "recorded": true
+ },
+ {
+  "name": "library vector, other address",
+  "address": "yj3v6A6gQkiRbChbGwvahiFZ6EfpYxk9na",
+  "signature": "IB+LpNmaTAkB8e6fGgocGKuZ2tAXJ4ZmhhVs7FbOOcHjHPgMHycpAFIl1ojb+PA6jyhufeOKQZKjPnI8VQnevRI=",
+  "message": "hello, world",
+  "result": false,
+  "recorded": true
+ },
+ {
+  "name": "library vector, other message",
+  "address": "yZKdLYCvDXa2kyQr8Tg3N6c3xeZoK7XDcj",
+  "signature": "IB+LpNmaTAkB8e6fGgocGKuZ2tAXJ4ZmhhVs7FbOOcHjHPgMHycpAFIl1ojb+PA6jyhufeOKQZKjPnI8VQnevRI=",
+  "message": "hello, world!",
+  "result": false,
+  "recorded": false
+ },
+ {
+  "name": "library bad signature",
+  "address": "yZKdLYCvDXa2kyQr8Tg3N6c3xeZoK7XDcj",
+  "signature": "H69qZ4mbZCcvXk7CWjptD5ypnYVLvQ3eMXLM8+1gX21SLH/GaFnAjQrDn37+TDw79i9zHhbiMMwhtvTwnPigZ6k=",
+  "message": "hello, world",
+  "result": false,
+  "recorded": false
+ },
+ {
+  "name": "mainnet uncompressed key",
+  "address": "XdoU3RXNYJqqutawCL7uXNDncezpnHPwy8",
+  "signature": "HK7txG6VTFahUuKdyQt3QnC/bQxbcaBDrdJ/APfif2MVPCPhs67ZcmH8AqJVNt0F87QloF0YlI0LJ80r6gZ2Y1k=",
+  "message": "This is an example of a signed message.",
+  "result": true,
+  "recorded": true
+ },
+ {
+  "name": "mainnet uncompressed key, long message",
+  "address": "XdoU3RXNYJqqutawCL7uXNDncezpnHPwy8",
+  "signature": "G67txG6VTFahUuKdyQt3QnC/bQxbcaBDrdJ/APfif2MVJoyw+riNQOsNQrREcNa571xd/tG3+I6i1AqAxIf3cc0=",
+  "message": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+  "result": true,
+  "recorded": false
+ },
+ {
+  "name": "mainnet uncompressed key, non-ASCII message",
+  "address": "XdoU3RXNYJqqutawCL7uXNDncezpnHPwy8",
+  "signature": "HK7txG6VTFahUuKdyQt3QnC/bQxbcaBDrdJ/APfif2MVc0I3fqGJ8A4HxXOtQ1ReGhDmSRBnp+cHSx5CX8T/KvI=",
+  "message": "Dash \u00e9\u20ac \ud83d\ude00",
+  "result": true,
+  "recorded": false
+ },
+ {
+  "name": "mainnet compressed key",
+  "address": "Xoh2Kb8UmyuxREVJZcMeL5BhgN5RqKcYZP",
+  "signature": "IK7txG6VTFahUuKdyQt3QnC/bQxbcaBDrdJ/APfif2MVPCPhs67ZcmH8AqJVNt0F87QloF0YlI0LJ80r6gZ2Y1k=",
+  "message": "This is an example of a signed message.",
+  "result": true,
+  "recorded": false
+ },
+ {
+  "name": "mainnet compressed key, long message",
+  "address": "Xoh2Kb8UmyuxREVJZcMeL5BhgN5RqKcYZP",
+  "signature": "H67txG6VTFahUuKdyQt3QnC/bQxbcaBDrdJ/APfif2MVJoyw+riNQOsNQrREcNa571xd/tG3+I6i1AqAxIf3cc0=",
+  "message": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+  "result": true,
+  "recorded": false
+ },
+ {
+  "name": "mainnet compressed key, non-ASCII message",
+  "address": "Xoh2Kb8UmyuxREVJZcMeL5BhgN5RqKcYZP",
+  "signature": "IK7txG6VTFahUuKdyQt3QnC/bQxbcaBDrdJ/APfif2MVc0I3fqGJ8A4HxXOtQ1ReGhDmSRBnp+cHSx5CX8T/KvI=",
+  "message": "Dash \u00e9\u20ac \ud83d\ude00",
+  "result": true,
+  "recorded": true
+ },
+ {
+  "name": "script address of the same hash",
+  "address": "7fQqF5FCBA7PME876SNXEYrVv6cqB9ZUQw",
+  "signature": "IK7txG6VTFahUuKdyQt3QnC/bQxbcaBDrdJ/APfif2MVPCPhs67ZcmH8AqJVNt0F87QloF0YlI0LJ80r6gZ2Y1k=",
+  "message": "This is an example of a signed message.",
+  "result": false,
+  "recorded": false
+ },
+ {
+  "name": "high s",
+  "address": "Xoh2Kb8UmyuxREVJZcMeL5BhgN5RqKcYZP",
+  "signature": "H67txG6VTFahUuKdyQt3QnC/bQxbcaBDrdJ/APfif2MVw9weTFEmjZ4D/V2qySL6CwaJPImWtBMwmAUyosm/3eg=",
+  "message": "This is an example of a signed message.",
+  "result": true,
+  "recorded": false
+ },
+ {
+  "name": "header says uncompressed",
+  "address": "Xoh2Kb8UmyuxREVJZcMeL5BhgN5RqKcYZP",
+  "signature": "HK7txG6VTFahUuKdyQt3QnC/bQxbcaBDrdJ/APfif2MVPCPhs67ZcmH8AqJVNt0F87QloF0YlI0LJ80r6gZ2Y1k=",
+  "message": "This is an example of a signed message.",
+  "result": false,
+  "recorded": false
+ },
+ {
+  "name": "trailing bytes after the signature",
+  "address": "Xoh2Kb8UmyuxREVJZcMeL5BhgN5RqKcYZP",
+  "signature": "IK7txG6VTFahUuKdyQt3QnC/bQxbcaBDrdJ/APfif2MVPCPhs67ZcmH8AqJVNt0F87QloF0YlI0LJ80r6gZ2Y1kBAgM=",
+  "message": "This is an example of a signed message.",
+  "result": true,
+  "recorded": false
+ },
+ {
+  "name": "r not on the curve",
+  "address": "Xoh2Kb8UmyuxREVJZcMeL5BhgN5RqKcYZP",
+  "signature": "HwAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAFAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAE=",
+  "message": "This is an example of a signed message.",
+  "error": "Invalid X",
+  "recorded": true
+ },
+ {
+  "name": "r on the curve, garbage",
+  "address": "Xoh2Kb8UmyuxREVJZcMeL5BhgN5RqKcYZP",
+  "signature": "HwAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAE=",
+  "message": "This is an example of a signed message.",
+  "result": false,
+  "recorded": false
+ },
+ {
+  "name": "r zero",
+  "address": "Xoh2Kb8UmyuxREVJZcMeL5BhgN5RqKcYZP",
+  "signature": "HwAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAE=",
+  "message": "This is an example of a signed message.",
+  "error": "Invalid X",
+  "recorded": false
+ },
+ {
+  "name": "r equal to the order",
+  "address": "Xoh2Kb8UmyuxREVJZcMeL5BhgN5RqKcYZP",
+  "signature": "IP////////////////////66rtzmr0igO7/SXozQNkFBAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAE=",
+  "message": "This is an example of a signed message.",
+  "error": "Point cannot be equal to Infinity",
+  "recorded": false
+ },
+ {
+  "name": "s zero",
+  "address": "Xoh2Kb8UmyuxREVJZcMeL5BhgN5RqKcYZP",
+  "signature": "HwAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+  "message": "This is an example of a signed message.",
+  "result": false,
+  "recorded": false
+ },
+ {
+  "name": "s equal to the order",
+  "address": "Xoh2Kb8UmyuxREVJZcMeL5BhgN5RqKcYZP",
+  "signature": "HwAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAB/////////////////////rqu3OavSKA7v9JejNA2QUE=",
+  "message": "This is an example of a signed message.",
+  "result": false,
+  "recorded": false
+ },
+ {
+  "name": "second key, x past the field, on the curve",
+  "address": "Xoh2Kb8UmyuxREVJZcMeL5BhgN5RqKcYZP",
+  "signature": "IQAAAAAAAAAAAAAAAAAAAAFFUSMZULdfxEAtoXIvybrvAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAU=",
+  "message": "This is an example of a signed message.",
+  "result": false,
+  "recorded": true
+ },
+ {
+  "name": "second key, x past the field, off the curve",
+  "address": "Xoh2Kb8UmyuxREVJZcMeL5BhgN5RqKcYZP",
+  "signature": "IQAAAAAAAAAAAAAAAAAAAAFFUSMZULdfxEAtoXIvybrzAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAU=",
+  "message": "This is an example of a signed message.",
+  "error": "Invalid X",
+  "recorded": false
+ },
+ {
+  "name": "second key, r small",
+  "address": "Xoh2Kb8UmyuxREVJZcMeL5BhgN5RqKcYZP",
+  "signature": "IgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAU=",
+  "message": "This is an example of a signed message.",
+  "error": "Invalid X",
+  "recorded": false
+ },
+ {
+  "name": "r above the order, below the field",
+  "address": "Xoh2Kb8UmyuxREVJZcMeL5BhgN5RqKcYZP",
+  "signature": "H/////////////////////66rtzmr0igO7/SXozQNkFGAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAU=",
+  "message": "This is an example of a signed message.",
+  "error": "Invalid X",
+  "recorded": false
+ },
+ {
+  "name": "r above the field",
+  "address": "Xoh2Kb8UmyuxREVJZcMeL5BhgN5RqKcYZP",
+  "signature": "H/////////////////////////////////////7///wwAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAU=",
+  "message": "This is an example of a signed message.",
+  "result": false,
+  "recorded": false
+ },
+ {
+  "name": "empty signature bytes",
+  "address": "Xoh2Kb8UmyuxREVJZcMeL5BhgN5RqKcYZP",
+  "signature": "====",
+  "message": "This is an example of a signed message.",
+  "error": "Invalid Argument: Error: i must be 0, 1, 2, or 3",
+  "recorded": false
+ },
+ {
+  "name": "header 26",
+  "address": "Xoh2Kb8UmyuxREVJZcMeL5BhgN5RqKcYZP",
+  "signature": "Gq7txG6VTFahUuKdyQt3QnC/bQxbcaBDrdJ/APfif2MVPCPhs67ZcmH8AqJVNt0F87QloF0YlI0LJ80r6gZ2Y1k=",
+  "message": "This is an example of a signed message.",
+  "error": "Invalid Argument: Error: i must be 0, 1, 2, or 3",
+  "recorded": false
+ },
+ {
+  "name": "header 35",
+  "address": "Xoh2Kb8UmyuxREVJZcMeL5BhgN5RqKcYZP",
+  "signature": "I67txG6VTFahUuKdyQt3QnC/bQxbcaBDrdJ/APfif2MVPCPhs67ZcmH8AqJVNt0F87QloF0YlI0LJ80r6gZ2Y1k=",
+  "message": "This is an example of a signed message.",
+  "error": "Invalid Argument: Error: i must be 0, 1, 2, or 3",
+  "recorded": true
+ },
+ {
+  "name": "no r",
+  "address": "Xoh2Kb8UmyuxREVJZcMeL5BhgN5RqKcYZP",
+  "signature": "HwAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+  "message": "This is an example of a signed message.",
+  "error": "Invalid Argument: Error: r must be 32 bytes",
+  "recorded": false
+ },
+ {
+  "name": "no s",
+  "address": "Xoh2Kb8UmyuxREVJZcMeL5BhgN5RqKcYZP",
+  "signature": "HwAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==",
+  "message": "This is an example of a signed message.",
+  "error": "Invalid Argument: Error: s must be 32 bytes",
+  "recorded": false
+ },
+ {
+  "name": "blanks where the plus signs were",
+  "address": "yZKdLYCvDXa2kyQr8Tg3N6c3xeZoK7XDcj",
+  "signature": "IB LpNmaTAkB8e6fGgocGKuZ2tAXJ4ZmhhVs7FbOOcHjHPgMHycpAFIl1ojb PA6jyhufeOKQZKjPnI8VQnevRI=",
+  "message": "hello, world",
+  "error": "Invalid Argument: Error: s must be 32 bytes",
+  "recorded": false
+ },
+ {
+  "name": "address with blanks around it",
+  "address": " Xoh2Kb8UmyuxREVJZcMeL5BhgN5RqKcYZP\n",
+  "signature": "IK7txG6VTFahUuKdyQt3QnC/bQxbcaBDrdJ/APfif2MVPCPhs67ZcmH8AqJVNt0F87QloF0YlI0LJ80r6gZ2Y1k=",
+  "message": "This is an example of a signed message.",
+  "result": true,
+  "recorded": false
+ }
+]

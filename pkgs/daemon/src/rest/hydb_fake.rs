@@ -13,6 +13,7 @@
 //! rather than as silently-wrong data.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -38,6 +39,9 @@ pub(crate) struct MemDb {
   addr_summaries: HashMap<String, HyDbQrAddrSummary>,
   addr_txs: HashMap<String, Vec<HyDbQrAddrTx>>,
   addr_utxos: HashMap<String, Vec<HyDbQrUtxo>>,
+  /// Counts the block rows `list` hands out, for tests that watch how much
+  /// of the chain a handler reads.
+  listed_blocks: Option<Arc<AtomicUsize>>,
 }
 
 impl MemDb {
@@ -48,6 +52,12 @@ impl MemDb {
   /// Seed one canonical block's detail (also serves height/hash lookups).
   pub(crate) fn with_block(mut self, block: HyDbQrBlockDetail) -> Self {
     self.blocks.push(block);
+    self
+  }
+
+  /// Count every block row `list` returns into `counter`.
+  pub(crate) fn counting_listed_blocks(mut self, counter: Arc<AtomicUsize>) -> Self {
+    self.listed_blocks = Some(counter);
     self
   }
 
@@ -132,10 +142,50 @@ impl MemDb {
 impl HyDbBlockIdx for MemDb {
   async fn list(
     &self,
-    _limit: u32,
-    _before: Option<HyDbCursor>,
+    limit: u32,
+    before: Option<HyDbCursor>,
   ) -> HyDbResult<HyDbPage<HyDbQrBlockSummary>> {
-    Ok(HyDbPage::last(Vec::new()))
+    // As the real read: newest first, below the cursor's height, at most
+    // 500 to a page, with a cursor only when there is more.
+    let before = match before {
+      Some(HyDbCursor(text)) => Some(
+        text
+          .parse::<u32>()
+          .map_err(|_| HyDbError::Decode(format!("invalid block cursor: {text}")))?,
+      ),
+      None => None,
+    };
+    let mut rows: Vec<&HyDbQrBlockDetail> = self
+      .blocks
+      .iter()
+      .filter(|block| before.is_none_or(|height| block.height.get() < height))
+      .collect();
+    rows.sort_by_key(|block| std::cmp::Reverse(block.height.get()));
+    let limit = limit.clamp(1, 500) as usize;
+    let has_more = rows.len() > limit;
+    let items: Vec<HyDbQrBlockSummary> = rows
+      .into_iter()
+      .take(limit)
+      .map(|block| HyDbQrBlockSummary {
+        height: block.height,
+        hash: block.hash,
+        prev_hash: block.prev_hash,
+        time: block.time,
+        bits: block.bits,
+        nonce: block.nonce,
+        version: block.version,
+        size: block.size,
+        tx_count: block.tx_count,
+      })
+      .collect();
+    if let Some(listed) = &self.listed_blocks {
+      listed.fetch_add(items.len(), Ordering::Relaxed);
+    }
+    let next = items
+      .last()
+      .filter(|_| has_more)
+      .map(|block| HyDbCursor(block.height.get().to_string()));
+    Ok(HyDbPage::new(items, next))
   }
 
   async fn by_height(&self, height: HyDbHeight) -> HyDbResult<Option<HyDbQrBlockDetail>> {

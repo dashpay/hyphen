@@ -84,6 +84,10 @@ pub type NetworkInfo = Value;
 /// Typed response for node `getpeerinfo`.
 pub type PeerInfo = Value;
 
+/// Typed response for node `spork show`: each spork's name and value, in the
+/// order the node lists them.
+pub type SporkMap = Vec<(String, Value)>;
+
 /// Typed response for node governance object listings keyed by hash.
 pub type GovernanceObjectMap = Vec<(String, Value)>;
 
@@ -400,6 +404,22 @@ impl CoreRpcClient {
       .await
   }
 
+  /// Read the node's current spork values.
+  ///
+  /// # Errors
+  ///
+  /// Returns `DaemonError::RestSource` when the RPC request or decode fails.
+  pub async fn get_sporks(&self) -> Result<SporkMap, DaemonError> {
+    let value = self
+      .call_value(
+        0,
+        "spork",
+        Value::Array(vec![Value::String("show".to_owned())]),
+      )
+      .await?;
+    decode_sporks(&value)
+  }
+
   /// Read the current best ChainLock from the node.
   ///
   /// # Errors
@@ -621,6 +641,10 @@ impl RpcSource for CoreRpcClient {
     CoreRpcClient::get_peer_info(self).await
   }
 
+  async fn get_sporks(&self) -> Result<SporkMap, DaemonError> {
+    CoreRpcClient::get_sporks(self).await
+  }
+
   async fn get_best_chainlock(&self) -> Result<BestChainLock, DaemonError> {
     CoreRpcClient::get_best_chainlock(self).await
   }
@@ -737,6 +761,35 @@ fn decode_governance_objects(value: Value) -> Result<GovernanceObjectMap, Daemon
   )
 }
 
+/// Put the sporks of `spork show` back into the node's order.
+///
+/// The node lists its sporks in the order it defines them, which is by their
+/// number. A decoded JSON object keeps its members by name instead, where
+/// `SPORK_17` comes before `SPORK_2`. A name without a number goes last.
+fn decode_sporks(value: &Value) -> Result<SporkMap, DaemonError> {
+  let object = value.as_object().ok_or_else(|| DaemonError::RestSource {
+    message: "RPC spork show decode: expected object".to_owned(),
+    kind: RestErrorKind::Other,
+  })?;
+  let number = |name: &str| {
+    name
+      .strip_prefix("SPORK_")
+      .and_then(|rest| rest.split('_').next())
+      .and_then(|digits| digits.parse::<u32>().ok())
+      .unwrap_or(u32::MAX)
+  };
+  let mut sporks: SporkMap = object
+    .iter()
+    .map(|(name, value)| (name.clone(), value.clone()))
+    .collect();
+  sporks.sort_by(|left, right| {
+    number(&left.0)
+      .cmp(&number(&right.0))
+      .then_with(|| left.0.cmp(&right.0))
+  });
+  Ok(sporks)
+}
+
 fn decode_governance_votes(value: Value) -> Result<GovernanceVoteMap, DaemonError> {
   let object = value.as_object().ok_or_else(|| DaemonError::RestSource {
     message: "RPC gobject getcurrentvotes decode: expected object".to_owned(),
@@ -764,10 +817,47 @@ mod tests {
 
   use super::{
     decode_best_chainlock, decode_mempool_info, decode_raw_mempool, decode_raw_transaction,
-    encode_basic_token, parse_chain_tx_stats, BestChainLock, CoreRpcClient, MempoolTxEntry,
-    RpcMetrics,
+    decode_sporks, encode_basic_token, parse_chain_tx_stats, BestChainLock, CoreRpcClient,
+    MempoolTxEntry, RpcMetrics,
   };
   use crate::config::{RpcAuth, RpcConfig};
+
+  #[test]
+  fn sporks_come_back_in_the_nodes_order() {
+    // The names as mainnet's node lists them; a JSON object sorts them by
+    // name, which puts 17 and 19 ahead of 2.
+    let value = serde_json::json!({
+      "SPORK_2_INSTANTSEND_ENABLED": 0,
+      "SPORK_3_INSTANTSEND_BLOCK_FILTERING": 0,
+      "SPORK_9_SUPERBLOCKS_ENABLED": 0,
+      "SPORK_17_QUORUM_DKG_ENABLED": 0,
+      "SPORK_19_CHAINLOCKS_ENABLED": 0,
+      "SPORK_21_QUORUM_ALL_CONNECTED": 1,
+      "SPORK_23_QUORUM_POSE": 0,
+      "SOMETHING_ELSE": 4_070_908_800_u64,
+    });
+    let sporks = decode_sporks(&value);
+    assert!(sporks.is_ok(), "an object decodes");
+    let names: Vec<String> = sporks
+      .unwrap_or_default()
+      .into_iter()
+      .map(|(name, _)| name)
+      .collect();
+    assert_eq!(
+      names,
+      [
+        "SPORK_2_INSTANTSEND_ENABLED",
+        "SPORK_3_INSTANTSEND_BLOCK_FILTERING",
+        "SPORK_9_SUPERBLOCKS_ENABLED",
+        "SPORK_17_QUORUM_DKG_ENABLED",
+        "SPORK_19_CHAINLOCKS_ENABLED",
+        "SPORK_21_QUORUM_ALL_CONNECTED",
+        "SPORK_23_QUORUM_POSE",
+        "SOMETHING_ELSE",
+      ]
+    );
+    assert!(decode_sporks(&serde_json::json!([])).is_err());
+  }
 
   /// F2: the chain-wide transaction count is the only honest denominator for
   /// transaction-side progress, so its two fields are read strictly.
