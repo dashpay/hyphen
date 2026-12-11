@@ -23,6 +23,7 @@ use axum::extract::{Path, State};
 use serde::Serialize;
 
 use super::gov::{RpcReply, RPC_INVALID_PARAMETER, RPC_MISC_ERROR};
+use super::node::NodeVersion;
 use super::nodejson::{NodeJson, Thrown};
 use super::{InsightError, InsightResult, Reply};
 use crate::rest::AppState;
@@ -65,13 +66,33 @@ fn parse_hex(text: &[u8]) -> Vec<u8> {
   bytes
 }
 
+/// Whether hexadecimal text is hexadecimal all the way: pairs of digits,
+/// with white space allowed before a pair and after the last one.
+fn is_whole_hex(text: &[u8]) -> bool {
+  let mut rest = text;
+  loop {
+    match rest {
+      [] => return true,
+      [space, tail @ ..] if is_space(*space) => rest = tail,
+      [first, second, tail @ ..] if first.is_ascii_hexdigit() && second.is_ascii_hexdigit() => {
+        rest = tail;
+      }
+      _ => return false,
+    }
+  }
+}
+
 /// The data of a request as the node receives it from Insight.
-fn sent_data(hexdata: &str) -> Result<Vec<u8>, InsightError> {
+fn sent_data(hexdata: &str, node: NodeVersion) -> Result<Vec<u8>, InsightError> {
   // Insight's RPC client announces the length of its request in characters
   // and sends it in bytes. With a character outside ASCII the node is left
   // with a request that is cut short, and says it cannot read it.
   if !hexdata.is_ascii() {
     return Err(InsightError::coded(RPC_PARSE_ERROR, "Parse error"));
+  }
+  // A node from 23 takes text that breaks off as no data at all.
+  if node.refuses_broken_hex() && !is_whole_hex(hexdata.as_bytes()) {
+    return Ok(Vec::new());
   }
   Ok(parse_hex(hexdata.as_bytes()))
 }
@@ -159,6 +180,7 @@ struct ProposalCheck<'a> {
   json: &'a NodeJson,
   network: Network,
   now: i64,
+  node: NodeVersion,
   messages: String,
 }
 
@@ -183,7 +205,21 @@ impl<'a> ProposalCheck<'a> {
   /// a complaint of the library's.
   fn text(&mut self, name: &str) -> Option<&'a [u8]> {
     let json = self.json;
-    self.caught(json.member(name).and_then(NodeJson::text))
+    let names_both = self.node.names_both_json_types();
+    self.caught(json.member(name).and_then(|member| {
+      member.text().map_err(|thrown| {
+        if names_both {
+          // The library of a node from 23 says what it found instead.
+          format!(
+            "JSON value of type {} is not of expected type string",
+            member.type_name()
+          )
+          .into()
+        } else {
+          thrown
+        }
+      })
+    }))
   }
 
   /// A member that has to be a number. One of another kind is passed over
@@ -293,7 +329,7 @@ impl<'a> ProposalCheck<'a> {
 /// Everything the node's proposal check has against `data`, in its words
 /// and its order; `None` when the proposal passes. The check stops at the
 /// first test that fails, which adds its own verdict to what it found.
-fn proposal_faults(data: &[u8], network: Network, now: i64) -> Option<String> {
+fn proposal_faults(data: &[u8], network: Network, now: i64, node: NodeVersion) -> Option<String> {
   let mut messages = String::new();
   let json = if data.len() > MAX_DATA_SIZE {
     messages.push_str(&format!("data exceeds {MAX_DATA_SIZE} characters;"));
@@ -319,6 +355,7 @@ fn proposal_faults(data: &[u8], network: Network, now: i64) -> Option<String> {
     json: &json,
     network,
     now,
+    node,
     messages,
   };
   let verdict = if !check.kind() {
@@ -349,18 +386,27 @@ struct Checked {
 
 /// The answer to `/gobject/check` for a node whose clock shows `now`.
 fn check_at(state: &AppState, hexdata: &str, now: i64) -> InsightResult {
-  let data = sent_data(hexdata)?;
+  let node = NodeVersion::of(state);
+  let data = sent_data(hexdata, node)?;
   if object_type(&data) != Some(PROPOSAL) {
     return Err(InsightError::coded(
       RPC_INVALID_PARAMETER,
       "Invalid object type, only proposals can be validated",
     ));
   }
-  match proposal_faults(&data, Network::of(state), now) {
-    Some(messages) => Err(InsightError::coded(
-      RPC_INVALID_PARAMETER,
-      format!("Invalid proposal data, error messages:{messages}"),
-    )),
+  match proposal_faults(&data, Network::of(state), now, node) {
+    Some(messages) => {
+      // A node from 23 puts a space before its list of messages.
+      let gap = if node.names_both_json_types() {
+        " "
+      } else {
+        ""
+      };
+      Err(InsightError::coded(
+        RPC_INVALID_PARAMETER,
+        format!("Invalid proposal data, error messages:{gap}{messages}"),
+      ))
+    }
     None => Reply::ok(&Checked { status: "OK" }),
   }
 }
@@ -380,9 +426,9 @@ pub(crate) async fn check(
   check_at(&state, &hexdata, node_time())
 }
 
-/// The answer to `/gobject/deserialize`.
-fn deserialized(hexdata: &str) -> InsightResult {
-  let data = sent_data(hexdata)?;
+/// The answer to `/gobject/deserialize` beside a node of version `node`.
+fn deserialized(hexdata: &str, node: NodeVersion) -> InsightResult {
+  let data = sent_data(hexdata, node)?;
   // The node prints whatever the read left behind, whole or not.
   let (read, _) = NodeJson::read(&data);
   let printed = read
@@ -401,8 +447,11 @@ fn deserialized(hexdata: &str) -> InsightResult {
 ///
 /// `400` with the node's message when the data breaks off between the name
 /// of an object's member and its value.
-pub(crate) async fn deserialize(Path(hexdata): Path<String>) -> InsightResult {
-  deserialized(&hexdata)
+pub(crate) async fn deserialize(
+  State(state): State<AppState>,
+  Path(hexdata): Path<String>,
+) -> InsightResult {
+  deserialized(&hexdata, NodeVersion::of(&state))
 }
 
 #[cfg(test)]
@@ -410,9 +459,12 @@ mod tests {
   use axum::http::StatusCode;
   use serde::Deserialize;
 
+  use super::super::node::tests::set_node_version;
+  use super::super::node::NodeVersion;
   use super::super::testing::get;
   use super::{
-    check_at, deserialized, object_type, parse_hex, proposal_faults, url_parses, Network,
+    check_at, deserialized, is_whole_hex, object_type, parse_hex, proposal_faults, url_parses,
+    Network,
   };
   use crate::rest::AppState;
 
@@ -491,9 +543,22 @@ mod tests {
     reply
   }
 
+  /// A daemon beside the node the answers were recorded from, at 22.0.
   fn state() -> AppState {
-    crate::tests::app_state()
+    let state = crate::tests::app_state();
+    set_node_version(&state, 220_000);
+    state
   }
+
+  /// The same daemon beside a node at 24.0.
+  fn later_state() -> AppState {
+    let state = crate::tests::app_state();
+    set_node_version(&state, 240_000);
+    state
+  }
+
+  const V22: NodeVersion = NodeVersion::V22_0;
+  const V24: NodeVersion = NodeVersion::V24_0;
 
   #[test]
   fn every_recorded_answer_is_given_again_at_its_time() {
@@ -501,7 +566,7 @@ mod tests {
       let (route, data) = answer.request();
       let result = match route {
         "check" => check_at(&state(), data, answer.at),
-        "deserialize" => deserialized(data),
+        "deserialize" => deserialized(data, V22),
         other => panic!("unexpected route {other}"),
       };
       let (status, body) = match result {
@@ -569,7 +634,7 @@ mod tests {
   }
 
   fn faults(text: &str) -> Option<String> {
-    proposal_faults(text.as_bytes(), MAINNET, NOW)
+    proposal_faults(text.as_bytes(), MAINNET, NOW, V22)
   }
 
   /// The body of `/gobject/check` for `text` at [`NOW`].
@@ -830,13 +895,90 @@ mod tests {
     let mainnet = proposal(&[]);
     let testnet = with("payment_address", &format!(r#""{TESTNET_ADDRESS}""#));
     let invalid = Some("payment_address is invalid;Invalid payment address;".to_owned());
-    assert_eq!(proposal_faults(mainnet.as_bytes(), MAINNET, NOW), None);
-    assert_eq!(proposal_faults(testnet.as_bytes(), MAINNET, NOW), invalid);
-    assert_eq!(proposal_faults(testnet.as_bytes(), TESTNET, NOW), None);
-    assert_eq!(proposal_faults(mainnet.as_bytes(), TESTNET, NOW), invalid);
+    let on = |text: &str, network| proposal_faults(text.as_bytes(), network, NOW, V22);
+    assert_eq!(on(&mainnet, MAINNET), None);
+    assert_eq!(on(&testnet, MAINNET), invalid);
+    assert_eq!(on(&testnet, TESTNET), None);
+    assert_eq!(on(&mainnet, TESTNET), invalid);
     // A mainnet script address is none on testnet.
     let script = with("payment_address", &format!(r#""{SCRIPT_ADDRESS}""#));
-    assert_eq!(proposal_faults(script.as_bytes(), TESTNET, NOW), invalid);
+    assert_eq!(on(&script, TESTNET), invalid);
+  }
+
+  // What follows for a node at 24.0 is from its sources. No answer of these
+  // two routes was recorded on testnet.
+  #[test]
+  fn a_later_node_words_its_complaints_differently() {
+    // At [`NOW`], so that the proposal has not run out.
+    let check = |text: String| match check_at(&later_state(), &hex::encode(text), NOW) {
+      Ok(reply) => reply.json,
+      Err(error) => error.parts().1,
+    };
+    // A space before the list of messages.
+    assert_eq!(
+      check(with("payment_amount", "0")),
+      "Invalid proposal data, error messages: payment_amount is negative;Invalid payment amount;. Code:-8"
+    );
+    // The JSON library names the type it found and the one it wanted.
+    assert_eq!(
+      check(with("name", "5")),
+      "Invalid proposal data, error messages: JSON value of type number is not of expected type string;name field not found;Invalid name;. Code:-8"
+    );
+    assert_eq!(
+      check(without("url")),
+      "Invalid proposal data, error messages: JSON value of type null is not of expected type string;url field not found;Invalid URL;. Code:-8"
+    );
+    // The same three beside a node at 22.0, as recorded there or as its
+    // sources say.
+    assert_eq!(
+      checked(&with("payment_amount", "0")),
+      "Invalid proposal data, error messages:payment_amount is negative;Invalid payment amount;. Code:-8"
+    );
+    assert_eq!(
+      checked(&with("name", "5")),
+      "Invalid proposal data, error messages:JSON value is not a string as expected;name field not found;Invalid name;. Code:-8"
+    );
+    // A proposal that passes is answered alike.
+    assert_eq!(check(proposal(&[])), r#"{"Object status":"OK"}"#);
+    assert_eq!(checked(&proposal(&[])), r#"{"Object status":"OK"}"#);
+  }
+
+  #[test]
+  fn a_later_node_takes_broken_hexadecimal_as_no_data() {
+    assert!(is_whole_hex(b""));
+    assert!(is_whole_hex(b"7b7d"));
+    assert!(is_whole_hex(b" 7B 7d\t\n"));
+    assert!(!is_whole_hex(b"7b7"));
+    assert!(!is_whole_hex(b"7b7dz"));
+    assert!(!is_whole_hex(b"7 b7d"));
+    assert!(!is_whole_hex(b"0x7b"));
+
+    let printed = |data: &str, node| {
+      let reply = deserialized(data, node).expect("a reply");
+      without_id(&reply.json).to_owned()
+    };
+    // Whole text reads alike on both.
+    assert_eq!(printed("5b315d", V22), r#"{"result":"[1]""#);
+    assert_eq!(printed("5b315d", V24), r#"{"result":"[1]""#);
+    // Text that breaks off: the older node uses what it could read, the
+    // later one nothing, and nothing prints as `null`.
+    assert_eq!(printed("5b315dz", V22), r#"{"result":"[1]""#);
+    assert_eq!(printed("5b315dz", V24), r#"{"result":"null""#);
+    assert_eq!(printed("5b315d7", V24), r#"{"result":"null""#);
+    assert_eq!(printed("", V24), printed("", V22));
+
+    // A proposal behind broken text is no proposal to the later node.
+    let broken = format!("{}zz", hex::encode(proposal(&[])));
+    let refused = |state| {
+      check_at(&state, &broken, NOW)
+        .expect_err("a refusal")
+        .parts()
+        .1
+    };
+    assert_eq!(
+      refused(later_state()),
+      "Invalid object type, only proposals can be validated. Code:-8"
+    );
   }
 
   #[tokio::test]

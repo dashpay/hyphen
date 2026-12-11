@@ -56,6 +56,7 @@ mod tests {
       block_hash: vec![0x22; 32],
       block_height: Some(42),
       core_height: Some(42),
+      signature: vec![0xbb],
       raw_chainlock: vec![0xaa],
       seen_at: 120,
     });

@@ -38,7 +38,7 @@ use super::num::JsNum;
 use super::tx::{self, Context, Shape, TxBody};
 use super::{
   block, db_err, js_parse_int, query_param, reorganised, unix_now, InsightError, InsightResult,
-  Reply,
+  Paths, Reply,
 };
 use crate::live::state::MempoolTx;
 use crate::rest::AppState;
@@ -82,43 +82,43 @@ const LIBRARY_VERSIONS: [u8; 4] = [76, 16, 140, 19];
 /// The address routes, for the module's router to merge.
 pub(super) fn routes() -> Router<AppState> {
   Router::new()
-    .route("/addr/{addr}", get(show))
-    .route("/addr/{addr}/utxo", get(utxo))
-    .route("/addr/{addr}/balance", figure_of_one(Figure::Balance))
-    .route(
+    .path("/addr/{addr}", get(show))
+    .path("/addr/{addr}/utxo", get(utxo))
+    .path("/addr/{addr}/balance", figure_of_one(Figure::Balance))
+    .path(
       "/addr/{addr}/totalReceived",
       figure_of_one(Figure::TotalReceived),
     )
-    .route("/addr/{addr}/totalSent", figure_of_one(Figure::TotalSent))
-    .route(
+    .path("/addr/{addr}/totalSent", figure_of_one(Figure::TotalSent))
+    .path(
       "/addr/{addr}/unconfirmedBalance",
       figure_of_one(Figure::UnconfirmedBalance),
     )
-    .route("/addrs/{addrs}", get(show_many))
-    .route("/addrs/{addrs}/utxo", get(utxo_many))
-    .route("/addrs/{addrs}/utxopage", get(utxo_page))
-    .route("/addrs/{addrs}/txs", get(txs))
-    .route("/addrs/{addrs}/balance", figure_of_many(Figure::Balance))
-    .route(
+    .path("/addrs/{addrs}", get(show_many))
+    .path("/addrs/{addrs}/utxo", get(utxo_many))
+    .path("/addrs/{addrs}/utxopage", get(utxo_page))
+    .path("/addrs/{addrs}/txs", get(txs))
+    .path("/addrs/{addrs}/balance", figure_of_many(Figure::Balance))
+    .path(
       "/addrs/{addrs}/totalReceived",
       figure_of_many(Figure::TotalReceived),
     )
-    .route(
+    .path(
       "/addrs/{addrs}/totalSent",
       figure_of_many(Figure::TotalSent),
     )
-    .route(
+    .path(
       "/addrs/{addrs}/unconfirmedBalance",
       figure_of_many(Figure::UnconfirmedBalance),
     )
     // A GET of one of the three POST paths is, to Insight, a summary of the
     // address list `utxo`, `utxopage` or `txs`, and fails as one.
-    .route("/addrs/utxo", post(utxo_posted).merge(literal("utxo")))
-    .route(
+    .path("/addrs/utxo", post(utxo_posted).merge(literal("utxo")))
+    .path(
       "/addrs/utxopage",
       post(utxo_page_posted).merge(literal("utxopage")),
     )
-    .route("/addrs/txs", post(txs_posted).merge(literal("txs")))
+    .path("/addrs/txs", post(txs_posted).merge(literal("txs")))
 }
 
 fn figure_of_one(figure: Figure) -> MethodRouter<AppState> {
@@ -1711,6 +1711,7 @@ mod tests {
       block_hash: vec![0x11; 32],
       block_height: Some(tip as i32),
       core_height: Some(tip as i32),
+      signature: Vec::new(),
       raw_chainlock: Vec::new(),
       seen_at: 0,
     });

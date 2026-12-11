@@ -25,11 +25,13 @@ mod fixed;
 mod gov;
 mod govdata;
 mod message;
+mod node;
 mod nodejson;
 mod nodesort;
 mod num;
 mod pools;
 pub(crate) mod socket;
+mod special;
 mod status;
 mod tx;
 
@@ -41,7 +43,7 @@ use axum::http::header::{HeaderName, HeaderValue, CONTENT_TYPE};
 use axum::http::{Method, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::get;
+use axum::routing::{get, MethodRouter};
 use axum::Router;
 use serde::Serialize;
 
@@ -60,44 +62,60 @@ const SCRIPT_TYPE: &str = "text/javascript; charset=utf-8";
 const TEXT_TYPE: &str = "text/html; charset=utf-8";
 const NOSNIFF: &str = "x-content-type-options";
 
+/// Registers a route the way Insight's web framework matches one: with or
+/// without a slash at the end. Clients rely on it; a wallet library asks for
+/// `/addr/<address>/?noTxList=1`.
+pub(crate) trait Paths: Sized {
+  /// Add `path`, and `path` followed by a slash, for the same handlers.
+  fn path(self, path: &str, methods: MethodRouter<AppState>) -> Self;
+}
+
+impl Paths for Router<AppState> {
+  fn path(self, path: &str, methods: MethodRouter<AppState>) -> Self {
+    self
+      .route(path, methods.clone())
+      .route(&format!("{path}/"), methods)
+  }
+}
+
 /// Build the Insight-compatible router. The caller nests it under
 /// [`ROUTE_PREFIX`].
 pub(crate) fn router(state: AppState) -> Router {
   Router::new()
-    .route("/status", get(status::show))
-    .route("/sync", get(status::sync))
-    .route("/peer", get(status::peer))
-    .route("/version", get(status::version))
-    .route("/blocks", get(blocks::list))
-    .route("/block/{blockHash}", get(block::show))
-    .route("/rawblock/{blockHash}", get(block::show_raw))
-    .route("/block-index/{height}", get(block::block_index))
-    .route("/block-headers/{blockIdentifier}", get(block::headers))
-    .route(
+    .path("/status", get(status::show))
+    .path("/sync", get(status::sync))
+    .path("/peer", get(status::peer))
+    .path("/version", get(status::version))
+    .path("/blocks", get(blocks::list))
+    .path("/block/{blockHash}", get(block::show))
+    .path("/rawblock/{blockHash}", get(block::show_raw))
+    .path("/block-index/{height}", get(block::block_index))
+    .path("/block-headers/{blockIdentifier}", get(block::headers))
+    .path(
       "/block-headers/{blockIdentifier}/{nbOfBlock}",
       get(block::headers_counted),
     )
-    .route("/tx/{txid}", get(tx::show))
-    .route("/rawtx/{txid}", get(tx::show_raw))
-    .route("/txs", get(tx::list))
+    .path("/tx/{txid}", get(tx::show))
+    .path("/rawtx/{txid}", get(tx::show_raw))
+    .path("/txs", get(tx::list))
     .merge(addr::routes())
-    .route("/masternodes/list", get(fixed::masternodes))
-    .route("/masternodes/validate/{payee}", get(fixed::masternodes))
-    .route("/utils/estimatefee", get(fixed::estimate_fee))
-    .route("/sporks", get(status::sporks))
-    .route(
+    .path("/masternodes/list", get(fixed::masternodes))
+    .path("/masternodes/validate/{payee}", get(fixed::masternodes))
+    .path("/utils/estimatefee", get(fixed::estimate_fee))
+    .path("/sporks", get(status::sporks))
+    .path(
       "/messages/verify",
       get(message::verify).post(message::verify_posted),
     )
-    .route("/gobject/list", get(gov::list))
-    .route("/gobject/list/{filter}", get(gov::list_filtered))
-    .route("/gobject/get/{hash}", get(gov::show))
-    .route("/gobject/check/{hexdata}", get(govdata::check))
-    .route("/gobject/deserialize/{hexdata}", get(govdata::deserialize))
-    .route("/gobject/info", get(gov::info))
-    .route("/gobject/count", get(gov::count))
-    .route("/gobject/votes/current/{hash}", get(gov::current_votes))
-    .route("/governance/budget/{blockindex}", get(gov::budget))
+    .path("/gobject/list", get(gov::list))
+    .path("/gobject/list/{filter}", get(gov::list_filtered))
+    .path("/gobject/get/{hash}", get(gov::show))
+    .path("/gobject/check/{hexdata}", get(govdata::check))
+    .path("/gobject/deserialize/{hexdata}", get(govdata::deserialize))
+    .path("/gobject/info", get(gov::info))
+    .path("/gobject/count", get(gov::count))
+    .path("/gobject/votes/current/{hash}", get(gov::current_votes))
+    .path("/governance/budget/{blockindex}", get(gov::budget))
     .fallback(not_found)
     .method_not_allowed_fallback(not_found)
     .layer(middleware::from_fn(envelope))
@@ -481,6 +499,33 @@ mod tests {
       answer.body,
       r#"{"status":404,"url":"/insight-api/nope","error":"Not found"}"#
     );
+  }
+
+  #[tokio::test]
+  async fn a_slash_at_the_end_of_a_path_changes_nothing() {
+    // Insight's web framework matches a route with or without it.
+    for (with, without) in [
+      ("/version/", "/version"),
+      ("/version/?callback=cb", "/version?callback=cb"),
+      ("/peer/", "/peer"),
+      ("/masternodes/list/", "/masternodes/list"),
+      ("/tx/zz/", "/tx/zz"),
+      ("/addr/abc/?noTxList=1", "/addr/abc?noTxList=1"),
+      ("/addr/abc/balance/", "/addr/abc/balance"),
+      ("/block-index/abc/", "/block-index/abc"),
+    ] {
+      let slashed = get(crate::tests::app_state(), with).await;
+      let plain = get(crate::tests::app_state(), without).await;
+      assert_eq!(slashed.status, plain.status, "{with}");
+      assert_eq!(slashed.content_type, plain.content_type, "{with}");
+      assert_eq!(slashed.body, plain.body, "{with}");
+      assert_ne!(slashed.status, StatusCode::NOT_FOUND, "{with}");
+    }
+    // Two slashes, or a slash where a value belongs, are still no route.
+    let answer = get(crate::tests::app_state(), "/version//").await;
+    assert_eq!(answer.status, StatusCode::NOT_FOUND);
+    let answer = get(crate::tests::app_state(), "/addr/").await;
+    assert_eq!(answer.status, StatusCode::NOT_FOUND);
   }
 
   #[tokio::test]

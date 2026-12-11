@@ -18,8 +18,6 @@ use crate::utils::{self, HashEndian};
 
 /// The node reports this when it has no ChainLock to show.
 const RPC_INTERNAL_ERROR: i32 = -32603;
-/// A ChainLock message ends with a 96-byte BLS signature.
-const CHAINLOCK_SIG_LEN: usize = 96;
 
 #[derive(Debug, Serialize)]
 struct InfoEnvelope {
@@ -65,13 +63,16 @@ struct BestChainLockEnvelope {
   bestchainlock: BestChainLock,
 }
 
-/// The node's answer to `getbestchainlock`.
+/// The node's answer to `getbestchainlock`. From 22.1 the node adds the
+/// whole ChainLock message as `hex`; it is printed when the node gave it.
 #[derive(Debug, Serialize)]
 pub(super) struct BestChainLock {
   blockhash: String,
   height: i32,
   signature: String,
   known_block: bool,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  hex: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -236,12 +237,9 @@ pub(super) async fn chainlock(state: &AppState) -> Result<BestChainLock, Insight
   let no_chainlock = || InsightError::coded(RPC_INTERNAL_ERROR, "Unable to find any ChainLock");
   let snapshot = state.live_state.chainlock().ok_or_else(no_chainlock)?;
   let height = snapshot.block_height.ok_or_else(no_chainlock)?;
-  let raw = &snapshot.raw_chainlock;
-  let signature = raw
-    .len()
-    .checked_sub(CHAINLOCK_SIG_LEN)
-    .and_then(|start| raw.get(start..))
-    .ok_or_else(no_chainlock)?;
+  if snapshot.signature.is_empty() {
+    return Err(no_chainlock());
+  }
   // The snapshot keeps the hash in display order, as the node printed it.
   let block_hash = utils::view_hex(&snapshot.block_hash, HashEndian::View);
   let ser_hash = utils::ser_endian(&snapshot.block_hash, HashEndian::View);
@@ -258,18 +256,52 @@ pub(super) async fn chainlock(state: &AppState) -> Result<BestChainLock, Insight
   Ok(BestChainLock {
     blockhash: block_hash,
     height,
-    signature: hex::encode(signature),
+    signature: hex::encode(&snapshot.signature),
     known_block,
+    hex: (!snapshot.raw_chainlock.is_empty()).then(|| hex::encode(&snapshot.raw_chainlock)),
   })
 }
 
-/// The indexed height, if there is one, and how far the index is in whole
-/// percent of the node's height.
+/// How far the index is behind the node.
+///
+/// Insight has one measure: the node's own estimate of how much of the chain
+/// it has verified. It rounds that to whole percent, shows the figure, and
+/// calls the node synced at 100. A node at the tip is within a rounding of
+/// one, so there the rule does no harm.
+///
+/// The daemon has two heights to compare, the index's and the node's, and
+/// they answer the question exactly. The rounded figure cannot: on a chain
+/// of two million blocks it reaches 100 while ten thousand blocks are still
+/// to be indexed. So the figure is kept for display, and whether the index
+/// is synced is read from the heights.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct Progress {
+  /// The indexed height, if the index has a tip.
+  pub(super) height: Option<u32>,
+  /// The index's share of the node's blocks, in whole percent.
+  pub(super) percentage: f64,
+  /// Whether the index holds every block the node has reported.
+  pub(super) synced: bool,
+}
+
+impl Progress {
+  fn of(height: Option<u32>, node_tip: i64) -> Self {
+    Self {
+      height,
+      percentage: sync_percentage(height, node_tip),
+      // With the node's height unknown, an index that has a tip counts as
+      // level with it, as it does for `/api/v1/status`.
+      synced: height.is_some_and(|height| node_tip <= i64::from(height)),
+    }
+  }
+}
+
+/// Read how far the index is.
 ///
 /// # Errors
 ///
 /// `503` when the index tip cannot be read.
-pub(super) async fn progress(state: &AppState) -> Result<(Option<u32>, f64), InsightError> {
+pub(super) async fn progress(state: &AppState) -> Result<Progress, InsightError> {
   let height = state
     .hydb()?
     .status()
@@ -278,7 +310,7 @@ pub(super) async fn progress(state: &AppState) -> Result<(Option<u32>, f64), Ins
     .map_err(|e| db_err(e, "insight sync tip"))?
     .map(|tip| tip.height.get());
   let node_tip = state.node_tip.load(std::sync::atomic::Ordering::Relaxed);
-  Ok((height, sync_percentage(height, node_tip)))
+  Ok(Progress::of(height, node_tip))
 }
 
 /// `GET /sync`.
@@ -287,16 +319,16 @@ pub(super) async fn progress(state: &AppState) -> Result<(Option<u32>, f64), Ins
 ///
 /// `503` when the index tip cannot be read.
 pub(crate) async fn sync(State(state): State<AppState>) -> InsightResult {
-  let (height, percentage) = progress(&state).await?;
+  let progress = progress(&state).await?;
   Reply::ok(&Sync {
-    status: if percentage >= 100.0 {
+    status: if progress.synced {
       "finished"
     } else {
       "syncing"
     },
-    block_chain_height: height.unwrap_or(0),
-    sync_percentage: JsNum(percentage),
-    height: height.unwrap_or(0),
+    block_chain_height: progress.height.unwrap_or(0),
+    sync_percentage: JsNum(progress.percentage),
+    height: progress.height.unwrap_or(0),
     error: None,
     kind: "bitcore node",
   })
@@ -381,7 +413,7 @@ mod tests {
 
   use super::super::block::tests::{block_row, GENESIS_HASH, TIP_BITS, TIP_HASH, TIP_HEIGHT};
   use super::super::testing::get;
-  use super::sync_percentage;
+  use super::{sync_percentage, Progress};
   use crate::live::state::{ChainLockSnapshot, NetworkSnapshot, SporkSnapshot};
   use crate::rest::AppState;
 
@@ -447,15 +479,14 @@ mod tests {
   async fn best_chainlock_reads_the_live_snapshot() {
     let signature = "a846d452c191865c68b5d646e7c32e7f96a6603a2713ad8d5609b1a87e18c3bf1f27951a87d0d0751d07972a167911b6054ab1ac268cf8d6d52b1db995a857e72ea71ae3fad921ffdba35a5d831796f25433c3ef29308fb5e3e11a6538e1ad30";
     let state = state();
-    // A ChainLock message: height, block hash, signature.
-    let mut raw = TIP_HEIGHT.to_le_bytes().to_vec();
-    raw.extend_from_slice(&super::super::block::tests::ser_hash(TIP_HASH));
-    raw.extend_from_slice(&hex::decode(signature).expect("signature hex"));
+    // The mainnet node, at 22.0, answered with four members and no `hex`,
+    // which is what the snapshot of such a node holds.
     state.live_state.set_chainlock(ChainLockSnapshot {
       block_hash: hex::decode(TIP_HASH).expect("hash hex"),
       block_height: Some(TIP_HEIGHT as i32),
       core_height: Some(TIP_HEIGHT as i32),
-      raw_chainlock: raw,
+      signature: hex::decode(signature).expect("signature hex"),
+      raw_chainlock: Vec::new(),
       seen_at: 0,
     });
     let answer = get(state, "/status?q=getBestChainLock").await;
@@ -465,6 +496,33 @@ mod tests {
         r#"{{"bestchainlock":{{"blockhash":"{TIP_HASH}","height":2585061,"signature":"{signature}","known_block":true}}}}"#
       )
     );
+  }
+
+  #[tokio::test]
+  async fn best_chainlock_carries_the_message_a_later_node_adds() {
+    // Recorded on testnet, from a node at 24.0: a fifth member, `hex`.
+    let recorded = r#"{"bestchainlock":{"blockhash":"00000099beb1e0752a672f8fcb59b0b60eda788352a574219d0633c34c249cef","height":1607016,"signature":"b5cabc61192482c666bd719948c4a62519ebeb4dc5d7e4ad07df5c2d5530407564d624d0045219254a2524c35d5966e107fb7b351d6cb503e40dcbc6b6f34a95c433082db8d7d250ea942a96eebcf0a5925d309ab2000ffcb725bc2dff122cea","known_block":true,"hex":"68851800ef9c244cc333069d2174a5528378da0eb6b059cb8f2f672a75e0b1be99000000b5cabc61192482c666bd719948c4a62519ebeb4dc5d7e4ad07df5c2d5530407564d624d0045219254a2524c35d5966e107fb7b351d6cb503e40dcbc6b6f34a95c433082db8d7d250ea942a96eebcf0a5925d309ab2000ffcb725bc2dff122cea"}}"#;
+    let node: serde_json::Value = serde_json::from_str(recorded).expect("recorded json");
+    let node = &node["bestchainlock"];
+    let text = |name: &str| node[name].as_str().expect("text member");
+    let locked = text("blockhash");
+    let mut state = crate::tests::app_state();
+    state.hydb = crate::rest::hydb_fake::MemDb::new()
+      .with_block(block_row(1_607_016, locked, GENESIS_HASH, TIP_BITS))
+      .with_tip(1_607_016, super::super::block::tests::ser_hash(locked))
+      .into_hydb();
+    // The snapshot as the ChainLock refresh builds it from that answer.
+    state.live_state.set_chainlock(ChainLockSnapshot {
+      block_hash: hex::decode(locked).expect("hash hex"),
+      block_height: Some(1_607_016),
+      core_height: Some(1_607_016),
+      signature: hex::decode(text("signature")).expect("signature hex"),
+      raw_chainlock: hex::decode(text("hex")).expect("message hex"),
+      seen_at: 0,
+    });
+    let answer = get(state, "/status?q=getBestChainLock").await;
+    assert_eq!(answer.status, StatusCode::OK);
+    assert_eq!(answer.body, recorded);
   }
 
   #[tokio::test]
@@ -589,5 +647,50 @@ mod tests {
     assert_eq!(sync_percentage(Some(10), 10), 100.0);
     assert_eq!(sync_percentage(Some(499), 999), 50.0);
     assert_eq!(sync_percentage(Some(0), 2_000_000), 0.0);
+  }
+
+  #[test]
+  fn synced_is_read_from_the_heights_and_not_from_the_rounded_figure() {
+    // Level with the node, or ahead of what it last reported.
+    assert!(Progress::of(Some(1_606_881), 1_606_881).synced);
+    assert!(Progress::of(Some(1_606_882), 1_606_881).synced);
+    // The node's height is not known: an index with a tip counts as level.
+    assert!(Progress::of(Some(10), -1).synced);
+    assert!(!Progress::of(None, -1).synced);
+    // One block behind shows 100 percent and is not synced.
+    let behind = Progress::of(Some(1_606_880), 1_606_881);
+    assert_eq!(behind.percentage, 100.0);
+    assert!(!behind.synced);
+    // So does an index that is seven thousand blocks behind.
+    let far_behind = Progress::of(Some(1_599_881), 1_606_881);
+    assert_eq!(far_behind.percentage, 100.0);
+    assert!(!far_behind.synced);
+  }
+
+  #[tokio::test]
+  async fn sync_says_syncing_until_the_index_is_level_with_the_node() {
+    use std::sync::atomic::Ordering;
+
+    // The node is five thousand blocks ahead of the index. In whole percent
+    // that is 100, which used to be answered as "finished".
+    let state = state();
+    state
+      .node_tip
+      .store(i64::from(TIP_HEIGHT) + 5000, Ordering::Relaxed);
+    let answer = get(state.clone(), "/sync").await;
+    assert_eq!(
+      answer.body,
+      r#"{"status":"syncing","blockChainHeight":2585061,"syncPercentage":100,"height":2585061,"error":null,"type":"bitcore node"}"#
+    );
+
+    // Level with the node: the answer the live service gives at its tip.
+    state
+      .node_tip
+      .store(i64::from(TIP_HEIGHT), Ordering::Relaxed);
+    let answer = get(state, "/sync").await;
+    assert_eq!(
+      answer.body,
+      r#"{"status":"finished","blockChainHeight":2585061,"syncPercentage":100,"height":2585061,"error":null,"type":"bitcore node"}"#
+    );
   }
 }

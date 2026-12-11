@@ -38,6 +38,7 @@ use hyphen_db::{HyDbCursor, HyDbHash, HyDbHeight};
 use serde::Serialize;
 use time::OffsetDateTime;
 
+use super::node::NodeVersion;
 use super::pools::{self, PoolInfo};
 use super::{
   block, db_err, js_parse_int, query_param, reorganised, InsightError, InsightResult, Reply,
@@ -155,10 +156,7 @@ async fn list_at(state: &AppState, query: Option<&str>, now: i64) -> InsightResu
     Some(text) => js_parse_int(&text),
     None => Some(BLOCK_LIMIT),
   };
-  // The node reads the newer bound first, and refuses what is not a 32-bit
-  // number.
-  let end = node_seconds(end)?;
-  let start = node_seconds(start)?;
+  let (end, start) = node_window(end, start, NodeVersion::of(state))?;
 
   // The node compares as unsigned numbers, so a negative bound is a very
   // late one.
@@ -221,8 +219,34 @@ async fn list_at(state: &AppState, query: Option<&str>, now: i64) -> InsightResu
   })
 }
 
-/// One bound of the window as the node's `getblockhashes` takes it: a JSON
-/// number that fits a signed 32-bit integer.
+/// The two bounds of the window as the node's `getblockhashes` takes them,
+/// the newer one first.
+///
+/// A bound that is no number reaches the node as JSON `null`. A node that
+/// checks its arguments' types refuses the call for every such bound at
+/// once, before it looks at the values. An older node reads the newer bound
+/// first and fails at the first one it cannot use.
+fn node_window(
+  end: Option<i64>,
+  start: Option<i64>,
+  node: NodeVersion,
+) -> Result<(i64, i64), InsightError> {
+  if node.checks_argument_types() {
+    let missing: Vec<(u8, &str)> = [(1, "high", end), (2, "low", start)]
+      .into_iter()
+      .filter(|(_, _, bound)| bound.is_none())
+      .map(|(position, name, _)| (position, name))
+      .collect();
+    if !missing.is_empty() {
+      return Err(node.refuses_null_numbers(&missing));
+    }
+  }
+  Ok((node_seconds(end)?, node_seconds(start)?))
+}
+
+/// One bound of the window as the node reads it: a JSON number that fits a
+/// signed 32-bit integer. The text for a bound that is no number is that of
+/// a node before 23; a later node has refused the call before it gets here.
 fn node_seconds(seconds: Option<i64>) -> Result<i64, InsightError> {
   match seconds {
     None => Err(InsightError::coded(
@@ -571,6 +595,7 @@ mod tests {
   use serde_json::Value;
 
   use super::super::block::tests::block_row;
+  use super::super::node::tests::set_node_version;
   use super::super::testing::get;
   use super::{date_seconds, date_text, has_date, list_at};
   use crate::rest::hydb_fake::MemDb;
@@ -841,24 +866,69 @@ mod tests {
     assert_eq!(answer.status, StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(answer.content_type, "text/html; charset=utf-8");
     assert_eq!(answer.body, "Please use yyyy-mm-dd format");
-    // Recorded: a month that does not exist is no date, and the node is
-    // asked with no number.
-    let answer = get(state(), "/blocks?blockDate=2014-13-45").await;
+    // Recorded on mainnet, from a node at 22.0: a month that does not exist
+    // is no date, and the node is asked with no number.
+    let at_22 = || {
+      let state = state();
+      set_node_version(&state, 220_000);
+      state
+    };
+    let answer = get(at_22(), "/blocks?blockDate=2014-13-45").await;
     assert_eq!(answer.status, StatusCode::BAD_REQUEST);
     assert_eq!(
       answer.body,
       "JSON value is not an integer as expected. Code:-1"
     );
-    // From the sources: a bound the node cannot hold in 32 bits.
+    // From the sources: the node reads the newer bound first, so one it
+    // cannot hold in 32 bits is what it complains of.
+    let answer = get(
+      at_22(),
+      "/blocks?blockDate=2014-13-45&startTimestamp=99999999999",
+    )
+    .await;
+    assert_eq!(answer.body, "JSON integer out of range. Code:-1");
+    // From the sources, the same for either node: a bound the node cannot
+    // hold in 32 bits.
     for path in [
       "/blocks?blockDate=2038-01-19",
       "/blocks?blockDate=1901-12-13",
       "/blocks?blockDate=2014-01-19&startTimestamp=99999999999",
     ] {
-      let answer = get(state(), path).await;
-      assert_eq!(answer.status, StatusCode::BAD_REQUEST, "{path}");
-      assert_eq!(answer.body, "JSON integer out of range. Code:-1", "{path}");
+      for state in [at_22(), state()] {
+        let answer = get(state, path).await;
+        assert_eq!(answer.status, StatusCode::BAD_REQUEST, "{path}");
+        assert_eq!(answer.body, "JSON integer out of range. Code:-1", "{path}");
+      }
     }
+  }
+
+  #[tokio::test]
+  async fn a_date_that_is_no_date_is_refused_as_a_later_node_refuses_it() {
+    let at_24 = || {
+      let state = state_of(rows_of(&[EARLY_60]), MemDb::new());
+      set_node_version(&state, 240_000);
+      state
+    };
+    // Recorded on testnet, from a node at 24.0: both bounds are no number,
+    // and the node names both before it runs the call.
+    let answer = get(at_24(), "/blocks?blockDate=2014-13-45").await;
+    assert_eq!(answer.status, StatusCode::BAD_REQUEST);
+    assert_eq!(answer.content_type, "text/html; charset=utf-8");
+    assert_eq!(
+      answer.body,
+      "Wrong type passed:\n{\n    \"Position 1 (high)\": \"JSON value of type null is not of expected type number\",\n    \"Position 2 (low)\": \"JSON value of type null is not of expected type number\"\n}. Code:-3"
+    );
+    // From the sources: with the newer bound given, only the older one is
+    // named, whatever the newer one's value.
+    let answer = get(
+      at_24(),
+      "/blocks?blockDate=2014-13-45&startTimestamp=99999999999",
+    )
+    .await;
+    assert_eq!(
+      answer.body,
+      "Wrong type passed:\n{\n    \"Position 2 (low)\": \"JSON value of type null is not of expected type number\"\n}. Code:-3"
+    );
   }
 
   // The remaining tests check what the Insight and node sources say, on
