@@ -21,6 +21,9 @@
 //!   the same way and means as little.
 //! - `/gobject/votes/:hash` is not served. The node no longer has the call
 //!   behind it, so the live service answers every request with an error.
+//!
+//! The two routes that work on data the caller sends, `/gobject/check` and
+//! `/gobject/deserialize`, are in [`super::govdata`].
 
 use std::cmp::Ordering;
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
@@ -38,9 +41,10 @@ use crate::live::state::GovernanceSummary;
 use crate::rest::{AppState, LiveFeature};
 
 /// The node's error code for a bad parameter.
-const RPC_INVALID_PARAMETER: i32 = -8;
-/// The node's error code for a parameter of the wrong JSON type.
-const RPC_MISC_ERROR: i32 = -1;
+pub(super) const RPC_INVALID_PARAMETER: i32 = -8;
+/// The node's error code for a parameter of the wrong JSON type, and for
+/// anything else its JSON library refuses to do.
+pub(super) const RPC_MISC_ERROR: i32 = -1;
 const HASH_HEX_LEN: usize = 64;
 /// The `type` a proposal's data carries, and a trigger's.
 const PROPOSAL: f64 = 1.0;
@@ -52,14 +56,14 @@ const REQUEST_ID_RANGE: u64 = 100_000;
 /// The node's JSON-RPC reply, which Insight passes on whole for the calls it
 /// does not reshape.
 #[derive(Debug, Serialize)]
-struct RpcReply<T: Serialize> {
+pub(super) struct RpcReply<T: Serialize> {
   result: T,
   error: Option<()>,
   id: u32,
 }
 
 impl<T: Serialize> RpcReply<T> {
-  fn of(result: T) -> Self {
+  pub(super) fn of(result: T) -> Self {
     Self {
       result,
       error: None,
@@ -966,21 +970,15 @@ mod tests {
   }
 
   #[tokio::test]
-  async fn routes_the_live_service_cannot_serve_are_not_found() {
-    // The live service answers the first with an error on every call; the
-    // others need the node at request time.
-    for path in [
-      format!("/gobject/votes/{SHOWN}"),
-      "/gobject/check/7b7d".to_owned(),
-      "/gobject/deserialize/7b7d".to_owned(),
-    ] {
-      let answer = get(state(), &path).await;
-      assert_eq!(answer.status, StatusCode::NOT_FOUND, "{path}");
-      assert_eq!(
-        answer.body,
-        format!(r#"{{"status":404,"url":"/insight-api{path}","error":"Not found"}}"#)
-      );
-    }
+  async fn the_route_the_live_service_cannot_serve_is_not_found() {
+    // The live service answers it with an error on every call.
+    let path = format!("/gobject/votes/{SHOWN}");
+    let answer = get(state(), &path).await;
+    assert_eq!(answer.status, StatusCode::NOT_FOUND);
+    assert_eq!(
+      answer.body,
+      format!(r#"{{"status":404,"url":"/insight-api{path}","error":"Not found"}}"#)
+    );
   }
 
   // Heights and budgets as the live service answered them. Every changing

@@ -23,7 +23,9 @@ mod block;
 mod blocks;
 mod fixed;
 mod gov;
+mod govdata;
 mod message;
+mod nodejson;
 mod nodesort;
 mod num;
 mod pools;
@@ -89,6 +91,8 @@ pub(crate) fn router(state: AppState) -> Router {
     .route("/gobject/list", get(gov::list))
     .route("/gobject/list/{filter}", get(gov::list_filtered))
     .route("/gobject/get/{hash}", get(gov::show))
+    .route("/gobject/check/{hexdata}", get(govdata::check))
+    .route("/gobject/deserialize/{hexdata}", get(govdata::deserialize))
     .route("/gobject/info", get(gov::info))
     .route("/gobject/count", get(gov::count))
     .route("/gobject/votes/current/{hash}", get(gov::current_votes))

@@ -157,7 +157,7 @@ The POST routes read `addrs`, `from`, `to`, `fromHeight` and `toHeight` from a f
 
 ### Governance
 
-Insight forwards each of these to a node RPC and reshapes some of the answers. Here the read routes are answered from what the governance refresh keeps in live state, so they need `[live] enable_governance`. They answer `503` until the first refresh has finished, because before it "unknown object" would not be true.
+Insight forwards each of these to a node RPC and reshapes some of the answers. Here the read routes are answered from what the governance refresh keeps in live state, so they need `[live] enable_governance`. They answer `503` until the first refresh has finished, because before it "unknown object" would not be true. `/gobject/check` and `/gobject/deserialize` work on data the caller sends; they are computed in the daemon and need neither the switch nor a refresh.
 
 | Route | Status | Source in Hyphen |
 | --- | --- | --- |
@@ -168,7 +168,8 @@ Insight forwards each of these to a node RPC and reshapes some of the answers. H
 | `GET /gobject/count` | ported | The node's `gobject count`, read with every governance refresh |
 | `GET /governance/budget/:blockindex` | ported, mainnet only | Computed from the height and mainnet's subsidy schedule. On another network it answers `503`: the daemon is not told that network's parameters |
 | `GET /gobject/votes/:hash` | not ported | Broken on the live service: the node no longer has `gobject getvotes`, so every call is answered `400` with the node's help text |
-| `GET /gobject/check/:hexdata`, `/gobject/deserialize/:hexdata` | not ported | The node validates or re-prints the caller's data. Both could be computed without the node, but its JSON reader and every message of its proposal check would have to be reproduced |
+| `GET /gobject/check/:hexdata` | ported | The node's proposal check, done in the daemon on the caller's data: the node's JSON reader and each of its tests and messages, with the daemon's clock and the address versions of its network |
+| `GET /gobject/deserialize/:hexdata` | ported | The caller's data read and printed again by a port of the node's JSON library |
 | `POST /gobject/submit` | not ported | A write; needs the node, like `/tx/send` |
 
 How the answers are shaped:
@@ -176,6 +177,45 @@ How the answers are shaped:
 - `/gobject/list` and `/gobject/get` are built by Insight from the node's answer: `DataObject` holds seven members of the object's data (`end_epoch`, `name`, `payment_address`, `payment_amount`, `start_epoch`, `type`, `url`), each only when the data has it. A trigger has one of them, so it shows as `{"type":2}`
 - `/gobject/votes/current`, `/gobject/info`, `/gobject/count` and `/governance/budget` are the node's JSON-RPC reply passed on whole: `{"result":...,"error":null,"id":<number>}`. The `id` is a number below 100000 that Insight's RPC client draws at random for each call. It is drawn at random here too
 - Live state receives objects and votes sorted by hash. The node's order is restored: objects by their hash as stored (the displayed hex read from its end), votes by the voting masternode's collateral outpoint and then by signal
+
+#### Checking and Printing a Caller's Data
+
+`/gobject/check/:hexdata` and `/gobject/deserialize/:hexdata` take a governance object's data as hexadecimal text in the path, the form a proposal has in `DataHex`. Insight passes it to the node's `gobject check` and `gobject deserialize`. Neither answer depends on anything the node knows apart from its network and its clock, so both are worked out in the daemon, from the node's sources at version 22.0.0, the version behind the live service.
+
+The node is lenient with the data, and that shows in the answers:
+
+- **Hexadecimal text is read as far as it goes.** Pairs of digits in either case, white space allowed before a pair. The first thing that is neither ends the data without an error, and a last digit without a partner is dropped. `zz` is empty data
+- **JSON is read by the node's own library**, which keeps the members of an object in the order written, keeps both members of a repeated name (the first is the one looked up), and keeps a number as the text it was written with
+- **A read that fails is not an error.** The node goes on with what had been read up to the fault: `[1,{"a":1,` counts as `[1,{"a":1}]`, and a proposal without its closing brace is checked like a whole one. Only data that breaks off between a member's name and its value cannot be used; the error for it is the text of the range check in the node's standard library
+- **Text is checked loosely.** An overlong encoding is taken and shortened, the two halves of a surrogate pair combine whether escaped or written as bytes, and a code point beyond Unicode's last passes. Insight then reads the node's reply as UTF-8, so each byte of such a code point arrives as U+FFFD
+
+`/gobject/deserialize` answers with the node's JSON-RPC reply passed on whole, like the routes above. Its `result` is a string: the data printed again without white space, names and numbers as written, text with the library's escapes (`"`, `\`, control characters and U+007F escaped, `/` and everything above ASCII as they are). Data that is no JSON at all prints as `null`.
+
+| Case | Answer |
+| --- | --- |
+| Any data but the next | `200 {"result":"<the data printed again>","error":null,"id":<number>}` |
+| The data breaks off after a member's name | `400 vector::_M_range_check: __n (which is <n>) >= this->size() (which is <n>). Code:-1`, `<n>` being the number of members that do have a value |
+
+`/gobject/check` first looks for the object's `type`: in the data when it is an object, or, in an older wrapping, in the second value of the first value of an array (`[["proposal",{...}]]`). The type has to be the number `1`, written so. Then it runs the proposal check, which stops at the first test that fails. A message is the node's complaints in the order they arose, each ending in a semicolon; a test that could not read its member adds the JSON library's complaint, `<member> field not found;` and its own verdict.
+
+| Case | Answer |
+| --- | --- |
+| The proposal passes | `200 {"Object status":"OK"}` |
+| No `type` of `1`: no data, no JSON, a trigger, a type written `"1"` or `1.0` | `400 Invalid object type, only proposals can be validated. Code:-8` |
+| More than 512 bytes of data | `400 Invalid proposal data, error messages:data exceeds 512 characters;JSON parsing error;. Code:-8` |
+| The older wrapping | `... error messages:Proposal must be a JSON object;JSON parsing error;. Code:-8` |
+| `name` is missing or not text | `... JSON value is not a string as expected;name field not found;Invalid name;` |
+| `name` is longer than 40 bytes, empty, or has a character other than letters, digits, `-` and `_` | `... name exceeds 40 characters;Invalid name;`, `name cannot be empty;`, `name contains invalid characters;` |
+| `start_epoch` or `end_epoch` is missing or not a number | `... start_epoch field not found;Invalid start:end range;` |
+| One of them is a number not written as an integer of 64 bits (`1.5`, `1e9`) | `... JSON integer out of range;start_epoch field not found;Invalid start:end range;` |
+| The end is not after the start; the end is not after the present second | `... end_epoch <= start_epoch;Invalid start:end range;`, `... expired;Invalid start:end range;` |
+| `payment_amount` is missing or not a number; too large for a double; zero or below | `... payment_amount field not found;Invalid payment amount;`, the same after `JSON double out of range;`, `... payment_amount is negative;Invalid payment amount;` |
+| `payment_address` is missing or not text; has white space; is no address of the network | `... JSON value is not a string as expected;payment_address field not found;Invalid payment address;`, `... payment_address can't have whitespaces;...`, `... payment_address is invalid;...` |
+| `url` is missing or not text; has white space; is shorter than 4 bytes; has a host with one square bracket of the two | `... JSON value is not a string as expected;url field not found;Invalid URL;`, `... url can't have whitespaces;...`, `... url too short;...`, `... url invalid;...` |
+| A member's name is the last thing in the data | `... vector::_M_range_check: __n (which is <n>) >= this->size() (which is <n>);<member> field not found;<verdict>` |
+| The data in the path has a character outside ASCII (either route) | `400 Parse error. Code:-32700` |
+
+An address is valid when it is Base58Check of 21 bytes whose version is the key-hash or the script-hash version of the daemon's network; this check takes script addresses. The last row comes from Insight, not from the node: its RPC client announces the length of a request in characters and sends it in bytes, so the node receives such a request cut short and cannot read it.
 
 ### Other Routes
 
@@ -258,6 +298,8 @@ These are differences in what a client can observe on the ported routes.
 - **The valid, delete and endorsed tallies in `/gobject/get` are fixed at zero.** Proposals are voted on with the funding signal; the others are unused in practice. A proposal that does carry such a vote shows it on Insight and not here. `/gobject/votes/current` still lists the vote itself
 - **Only proposals have their votes kept.** Triggers exist in the days before a superblock; they are listed and shown, but `/gobject/votes/current` for a trigger answers with an empty `result`
 - **An object whose data is not JSON is left out of `/gobject/list`.** Insight fails the whole request on such an object
+- **`/gobject/check` goes by the daemon's clock and the daemon's network.** The node holds a proposal's end against its own clock, corrected by what its peers report, and takes an address of its own network. Here it is the clock of the daemon's host and the address versions the daemon is configured with. In the seconds around a proposal's end the two can answer differently
+- **A path value Express cannot decode is answered differently**, on every route with a value in its path. Express refuses one whose escapes are not UTF-8 (`%E9` alone) or not escapes (`%zz`) with `400` and a page of its own (`Failed to decode param`), going by its sources; that answer was not recorded. Here the first is refused with `400` and a sentence of the web framework's, and in the second the percent sign is read as itself, so the route answers for the value `%zz`
 - **`/currency` shares one fetch.** The container in `contrib/deploy` lets requests that arrive during a fetch wait for it, gives the fetch ten seconds, and keeps the last rates when the source answers something unreadable. Insight starts a fetch per request while it has no rates, sets no limit, and does not survive an unreadable answer
 - **A sent transaction goes to an evonode's Core, not to the Core beside the index.** The container in `contrib/deploy` reaches it through DAPI, so the node that judges the transaction is another one, of another version perhaps, and its wording is what the caller gets. Three things differ from Insight in practice. Insight tells the node to refuse a fee rate above 0.00015 per kB; DAPI passes no limit, so the node's own default applies and a transaction with a very high fee is taken. A refusal the node files under its general error with a reason other than the two named under [Sending a Transaction](#sending-a-transaction) arrives as `-26`, not `-25`. And a transaction can be visible on the network a moment before the index beside hyphend has it
 - **Express conveniences are not reproduced**: `ETag` and `304` answers, case-insensitive paths, the optional trailing slash, and the `X-Powered-By` header
@@ -271,7 +313,7 @@ These are differences in what a client can observe on the ported routes.
 - **An address with a character outside Latin-1** is always `Checksum mismatch`. Insight's decoder does not refuse such a character; it decodes garbage, which for a string of a few characters can fail the length test first
 - **The body of a GET request is ignored**, and a compressed request body is not unpacked. Insight reads `addrs`, the paging options and the three values of `/messages/verify` from either
 
-Not yet compared with the node, because no recorded answer covers them: the names of uncommon script opcodes; `vin[].addr` for an input that spends a pay-to-pubkey output; a trigger on the governance routes (none existed when the answers were recorded; what is served follows from Insight's code); a mempool transaction on the address routes, and one that is a special transaction or spends another mempool transaction's output (the one recorded is a plain payment of mined outputs); two unspent outputs of one address at the same height; the heap sort the node's sort falls back to on input built to defeat it; on `/blocks`, a `limit` that is zero, negative or no number, a bound that does not fit 32 bits, and two blocks of one height; and on `/messages/verify`, every refusal but the four that were recorded (the others follow a model of the library that gives the recorded answers).
+Not yet compared with the node, because no recorded answer covers them: the names of uncommon script opcodes; `vin[].addr` for an input that spends a pay-to-pubkey output; a trigger on the governance routes (none existed when the answers were recorded; what is served follows from Insight's code); a mempool transaction on the address routes, and one that is a special transaction or spends another mempool transaction's output (the one recorded is a plain payment of mined outputs); two unspent outputs of one address at the same height; the heap sort the node's sort falls back to on input built to defeat it; on `/blocks`, a `limit` that is zero, negative or no number, a bound that does not fit 32 bits, and two blocks of one height; on `/messages/verify`, every refusal but the four that were recorded (the others follow a model of the library that gives the recorded answers); and on `/gobject/check` and `/gobject/deserialize`, what follows from the sources of the node and of Insight's RPC client without a recorded answer: data with a character outside ASCII, white space inside hexadecimal text, the messages `name exceeds 40 characters`, `name cannot be empty`, the two about white space and `<member> field not found` for a member that is missing or of another kind where the JSON library has no complaint of its own, the second in which a proposal runs out, and the corners of the JSON reader beyond those recorded (nesting deeper than 512, a minus sign as the last byte, a surrogate pair above the second plane).
 
 ## How It Is Checked
 
@@ -281,6 +323,7 @@ The tests in `pkgs/daemon/src/insight` hold answers recorded from the live servi
 - Block 100 covers the early chain: a pay-to-pubkey coinbase, the first reward era, and a block without a pool
 - The status routes, the error bodies, the JSONP wrapper, the `404` body and the CORS headers are each compared with the recorded answer for the same request
 - Governance starts from the node's side: what the mainnet node answered to `gobject list all proposals` and `gobject get`, the calls the refresh makes, was recorded in the same moment as Insight's answers (block 2585088, 28 proposals). The tests put the node's answers through the refresh's own row builder and expect Insight's `/gobject/list` and `/gobject/get` byte for byte, and `/gobject/votes/current`, `/gobject/info` and `/gobject/count` byte for byte up to the `id`
+- `/gobject/check` and `/gobject/deserialize` were recorded with 26 requests, all in `fixtures/mainnet-gobject-answers.json`. They are built around the data of a proposal mainnet held at the time (blocks 2585687 to 2585690). For the check: the proposal as it is, without its closing brace, in the older wrapping, padded beyond 512 bytes, paid to a script address, and with one member changed for each of nine refusals; a trigger; an object of nothing but its `type`; data that ends after a member's name; and text that is not hexadecimal. For the printing route: the proposal, numbers and text in spellings that show what the node keeps and what it rewrites, data that breaks off inside an array and after a name, text that is not hexadecimal, hexadecimal text with something else behind it, a value with more behind it, and text in four encodings the node's library lets pass. One test gives every answer again for the second it was recorded in, byte for byte, up to the `id` of a passed-on reply. A second sends the 18 requests whose answer does not depend on the day through the router and compares status, content type and body. The other messages of the check and the corners of the JSON reader are tested against what the node's sources say
 - The superblock budget is compared with Insight's answer at thirty heights: before the first superblock, on both sides of each yearly decline and of the height from which the share doubled, and far beyond the tip. The ways a height can be written or be refused are each compared with the recorded answer
 - The address routes are checked against four sets of mainnet addresses, chosen old and quiet so the recordings stay true:
   - one address with 23 transactions and 21 unspent outputs: its summary with every paging variant, the four figures, `/utxo`, `/utxopage`, two windows of `/addrs/.../txs` and two pages of `/txs?address=`
@@ -305,7 +348,7 @@ In the order a drop-in replacement needs it:
 2. **Address reads by offset.** The address routes walk the index's cursors to reach an offset and read every history row to merge several addresses. A read of `address_txs` by offset, a count of distinct transactions over several addresses, and a merged read would remove the row limits under [Known Differences](#known-differences) and most of the cost
 3. **A transaction sent for real through the container**, on testnet, to see the answer of a transaction that is taken on a live network
 4. **The remaining special-transaction objects**, each checked against a recorded answer of its type
-5. **Of governance** `/gobject/check`, `/gobject/deserialize` and `/gobject/submit`. The last is a write to the node for which DAPI has no call
+5. **Of governance** `/gobject/submit`: a write to the node for which DAPI has no call
 6. **The socket.io events**, if any client still depends on them
 7. **A read of blocks by time.** `/blocks` finds its window on height and reads two days of block rows for one day. A read on `idx_blocks_time` in `hyphen-db`, ordered as the node orders its timestamp index, would do it in one query and remove the row limit and the assumption about block times under [Known Differences](#known-differences). The coinbase script on the block row would save the two reads per block for `poolInfo`
 8. **`spentHeight` in one read.** `hyphen-db` knows the spend height of an output; carrying it on the output row would save a lookup per spent output
