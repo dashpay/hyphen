@@ -21,8 +21,8 @@ use async_trait::async_trait;
 
 use super::pipeline::IngestDerive;
 use super::scratch::{AddrDelta, HyDbDeriveError, MetricInputs, Scratch};
-use crate::records::{HyDbDataSrc, PgTx, SpentOutput};
-use crate::types::HyDbOutpoint;
+use crate::records::{HyDbDataSrc, HyDbTx, PgTx, SpentOutput};
+use crate::types::{HyDbOutpoint, HyDbTxType};
 use crate::util::accumulate_chainwork;
 
 /// The Postgres-backed deriver: decode via the caller's data source, resolve
@@ -225,6 +225,15 @@ impl IngestDerive for PgDeriver {
       if coinbase_tx {
         coinbase_value += btx.value_out.0;
         fees.push(None);
+      } else if btx.tx_type == HyDbTxType::AssetUnlock {
+        // Asset unlocks have no inputs. Their outputs are withdrawn from the
+        // credit pool, and the payload fee is destroyed from that pool rather
+        // than paid to the miner. Treating `0 - value_out` as a normal fee
+        // would manufacture supply and store a negative transaction fee.
+        let (fee, unspendable_release) = asset_unlock_adjustment(btx)?;
+        fee_total += fee;
+        unspendable_delta += unspendable_release;
+        fees.push(Some(fee));
       } else {
         let fee = value_in - btx.value_out.0;
         fee_total += fee;
@@ -252,6 +261,49 @@ impl IngestDerive for PgDeriver {
     );
     Ok(())
   }
+}
+
+/// Read the protocol fee carried by an asset-unlock payload.
+///
+/// The storage crate receives special payloads as JSON because the daemon owns
+/// their wire decoding. A missing or malformed fee would make the supply
+/// summary unverifiable, so fail derivation instead of silently treating it as
+/// zero.
+fn asset_unlock_adjustment(tx: &HyDbTx) -> Result<(i64, i64), HyDbDeriveError> {
+  let fee = tx
+    .payload
+    .as_ref()
+    .and_then(|payload| payload.json.get("fee"))
+    .and_then(serde_json::Value::as_u64)
+    .ok_or_else(|| HyDbDeriveError::Malformed {
+      what: format!(
+        "asset unlock {} has no valid fee payload",
+        hex::encode(tx.txid.0)
+      ),
+    })?;
+  let fee = i64::try_from(fee).map_err(|_| HyDbDeriveError::Malformed {
+    what: format!(
+      "asset unlock {} fee exceeds the storable range",
+      hex::encode(tx.txid.0)
+    ),
+  })?;
+  if fee == 0 {
+    return Err(HyDbDeriveError::Malformed {
+      what: format!("asset unlock {} has a zero fee", hex::encode(tx.txid.0)),
+    });
+  }
+  let release = tx
+    .value_out
+    .0
+    .checked_add(fee)
+    .and_then(i64::checked_neg)
+    .ok_or_else(|| HyDbDeriveError::Malformed {
+      what: format!(
+        "asset unlock {} release exceeds the storable range",
+        hex::encode(tx.txid.0)
+      ),
+    })?;
+  Ok((fee, release))
 }
 
 /// Record that this block spends `packed`, refusing a second claim on it.
@@ -289,6 +341,38 @@ fn claim_spend(
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  fn tx_with_payload(payload: serde_json::Value) -> HyDbTx {
+    HyDbTx {
+      txid: crate::types::HyDbHash([0xCC; 32]),
+      block_pos: 0,
+      version: 3,
+      tx_type: HyDbTxType::AssetUnlock,
+      lock_time: 0,
+      size: 0,
+      value_out: crate::types::HyDbAmount(0),
+      inputs: Vec::new(),
+      outputs: Vec::new(),
+      payload: Some(crate::records::HyDbPayload {
+        protx_hash: None,
+        json: payload,
+      }),
+      validator_events: Vec::new(),
+    }
+  }
+
+  #[test]
+  fn asset_unlock_adjustment_requires_fee_and_releases_outputs_plus_fee() {
+    let mut tx = tx_with_payload(serde_json::json!({"fee": 190}));
+    tx.value_out = crate::types::HyDbAmount(1_000);
+    assert_eq!(asset_unlock_adjustment(&tx).ok(), Some((190, -1_190)));
+
+    let missing = tx_with_payload(serde_json::json!({}));
+    assert!(asset_unlock_adjustment(&missing).is_err());
+
+    let zero = tx_with_payload(serde_json::json!({"fee": 0}));
+    assert!(asset_unlock_adjustment(&zero).is_err());
+  }
 
   fn outpoint(txid_byte: u8, vout: u32) -> HyDbOutpoint {
     HyDbOutpoint {
