@@ -33,11 +33,12 @@ pub(super) struct MetricInputs {
   pub unspendable_created: i64,
   pub inputs_spent: i64,
   pub coinbase_value: i64,
-  /// Sum of all non-coinbase transaction fees in the block. The true supply
-  /// delta is `coinbase_value - fee_total` (the subsidy).
+  /// Sum of miner-paid transaction fees and protocol fees burned by the block.
+  /// The net supply delta is `coinbase_value - fee_total`.
   pub fee_total: i64,
   /// Value newly parked in addressless outputs minus value released from
-  /// them, so `supply_summary.unspendable_value` stays exact.
+  /// addressless outputs or the credit pool, so
+  /// `supply_summary.unspendable_value` stays exact.
   pub unspendable_delta: i64,
   pub raw_len: i64,
 }

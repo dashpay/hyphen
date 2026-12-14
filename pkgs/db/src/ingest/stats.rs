@@ -43,8 +43,9 @@ impl IngestStage for StatsStage {
     // below rather than silently restarting the totals from zero.
     let tx_delta = block.txs.len() as i64;
     let utxo_spendable_delta = metrics.spendable_created - metrics.inputs_spent;
-    // True supply delta is the subsidy: coinbase output value minus the fees
-    // it recycles (counting full coinbase value would double-count every fee).
+    // True supply delta is net issuance: coinbase output value minus fees. This
+    // includes the protocol fee burned by an asset unlock, which is not paid
+    // through the coinbase and therefore must be accounted for explicitly.
     let supply_delta = metrics.coinbase_value - metrics.fee_total;
     let credit_pool = block
       .header
